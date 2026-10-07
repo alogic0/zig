@@ -1675,7 +1675,10 @@ pub const Object = struct {
                     try writeZllvmAirTypedOperand(writer, pt, air, "ref", try_ptr.error_union_ptr);
                     writer.print("|2", .{}) catch return error.OutOfMemory;
                     try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", try_ptr.error_union_ptr);
-                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "payload_ptr_type", try_ptr.error_union_payload_ptr_ty);
+                    var type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+                    defer type_buffer.deinit();
+                    type_buffer.writer.print("<type, {f}>", .{try_ptr.error_union_payload_ptr_ty.fmt(pt.zcu)}) catch return error.OutOfMemory;
+                    try writeZllvmAirStringDetail(writer, "payload_ptr_type", type_buffer.written());
                 },
                 .cmpxchg_weak,
                 .cmpxchg_strong,
