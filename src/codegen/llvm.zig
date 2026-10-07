@@ -954,7 +954,12 @@ pub const Object = struct {
         const target = o.builder.target_triple.slice(&o.builder) orelse "-";
         const root_source = o.zcu.main_mod.root_src_path;
         const wrapper = comp.environ_map.get("ZLLVM_WRAPPER") orelse root_source;
-        const mode = @tagName(comp.root_mod.optimize_mode);
+        const mode = switch (comp.root_mod.optimize_mode) {
+            .debug => "Debug",
+            .fast => "ReleaseFast",
+            .safe => "ReleaseSafe",
+            .small => "ReleaseSmall",
+        };
 
         var file = Io.Dir.cwd().createFile(io, export_path, .{}) catch |err|
             return diags.fail("failed to create z_llvm AIR export '{s}': {t}", .{ export_path, err });
