@@ -1594,7 +1594,7 @@ pub const Object = struct {
                     try writeZllvmAirU32Detail(writer, "field_index", field_index);
                 },
                 .struct_field_ptr,
-                .struct_field_val,
+                .agg_field_val,
                 => {
                     const ty_pl = datas[raw_index].ty_pl;
                     const field = air.extraData(Air.StructField, ty_pl.payload).data;
@@ -2329,7 +2329,7 @@ pub const Object = struct {
             .struct_field_ptr_index_1,
             .struct_field_ptr_index_2,
             .struct_field_ptr_index_3,
-            .struct_field_val,
+            .agg_field_val,
             .slice,
             .slice_len,
             .slice_ptr,
