@@ -749,7 +749,7 @@ pub const Object = struct {
         o: *Object,
         io: std.Io,
         options: EmitOptions,
-    ) error{ LinkFailure, OutOfMemory }!bool {
+    ) link.Error!bool {
         const zcu = o.zcu;
         const comp = zcu.comp;
         const diags = &comp.link_diags;
@@ -816,7 +816,7 @@ pub const Object = struct {
         mode: []const u8,
         passes: []const u8,
         writer_mode: []const u8,
-    ) error{ LinkFailure, OutOfMemory }!void {
+    ) link.Error!void {
         const comp = o.zcu.comp;
         const diags = &comp.link_diags;
         const marker_path = comp.environ_map.get("ZLLVM_MARKER_PATH") orelse return;
@@ -854,7 +854,7 @@ pub const Object = struct {
         io: std.Io,
         wrapper: []const u8,
         mode: []const u8,
-    ) error{ LinkFailure, OutOfMemory }!void {
+    ) link.Error!void {
         const comp = o.zcu.comp;
         const diags = &comp.link_diags;
         const environ = comp.environ_map;
@@ -938,7 +938,7 @@ pub const Object = struct {
     fn writeZllvmAirExport(
         o: *Object,
         io: std.Io,
-    ) error{ LinkFailure, OutOfMemory }!void {
+    ) link.Error!void {
         const comp = o.zcu.comp;
         const diags = &comp.link_diags;
         const export_path = comp.environ_map.get("ZLLVM_AIR_EXPORT_PATH") orelse return;
@@ -1050,11 +1050,11 @@ pub const Object = struct {
 
         var type_buffer: std.Io.Writer.Allocating = .init(o.gpa);
         defer type_buffer.deinit();
-        type_buffer.writer.print("{f}", .{function_type.fmt(pt)}) catch return error.OutOfMemory;
+        type_buffer.writer.print("{f}", .{function_type.fmt(pt.zcu)}) catch return error.OutOfMemory;
 
         var air_buffer: std.Io.Writer.Allocating = .init(o.gpa);
         defer air_buffer.deinit();
-        air.write(&air_buffer.writer, pt, liveness.*) catch return error.OutOfMemory;
+        air.write(&air_buffer.writer, pt.zcu, liveness.*) catch return error.OutOfMemory;
 
         var structured_air_buffer: std.Io.Writer.Allocating = .init(o.gpa);
         defer structured_air_buffer.deinit();
@@ -1128,12 +1128,12 @@ pub const Object = struct {
                 result_type_buffer.writer.writeAll(static_result_type) catch return error.OutOfMemory;
             } else if (tag == .shuffle_one) {
                 if (zllvmTryUnwrapShuffleOne(pt, air, inst)) |shuffle| {
-                    result_type_buffer.writer.print("{f}", .{shuffle.result_ty.fmt(pt)}) catch return error.OutOfMemory;
+                    result_type_buffer.writer.print("{f}", .{shuffle.result_ty.fmt(pt.zcu)}) catch return error.OutOfMemory;
                 } else {
                     result_type_buffer.writer.writeAll("typed-result") catch return error.OutOfMemory;
                 }
             } else if (zllvmTypedResultAirTag(tag)) {
-                result_type_buffer.writer.print("{f}", .{air.typeOfIndex(inst, ip).fmt(pt)}) catch return error.OutOfMemory;
+                result_type_buffer.writer.print("{f}", .{air.typeOfIndex(inst, ip).fmt(pt.zcu)}) catch return error.OutOfMemory;
             } else {
                 result_type_buffer.writer.writeAll("typed-result") catch return error.OutOfMemory;
             }
@@ -1159,7 +1159,7 @@ pub const Object = struct {
                         writer.print("alloc|0|1", .{}) catch return error.OutOfMemory;
                         var allocated_type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
                         defer allocated_type_buffer.deinit();
-                        allocated_type_buffer.writer.print("{f}", .{allocated_ty.fmt(pt)}) catch return error.OutOfMemory;
+                        allocated_type_buffer.writer.print("{f}", .{allocated_ty.fmt(pt.zcu)}) catch return error.OutOfMemory;
                         try writeZllvmAirStringDetail(writer, "allocated_type", allocated_type_buffer.written());
                     } else {
                         writer.print("alloc|0|0", .{}) catch return error.OutOfMemory;
@@ -1433,7 +1433,7 @@ pub const Object = struct {
                     try writeZllvmAirStringDetail(writer, "error_set_has_value_contract", "zllvm-error-set-has-value-v1");
                     var error_set_type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
                     defer error_set_type_buffer.deinit();
-                    error_set_type_buffer.writer.print("{f}", .{ty_op.ty.toType().fmt(pt)}) catch return error.OutOfMemory;
+                    error_set_type_buffer.writer.print("{f}", .{ty_op.ty.toType().fmt(pt.zcu)}) catch return error.OutOfMemory;
                     try writeZllvmAirStringDetail(writer, "error_set_type", error_set_type_buffer.written());
                 },
                 .splat => {
@@ -1769,7 +1769,7 @@ pub const Object = struct {
                 var result_buffer: std.Io.Writer.Allocating = .init(o.gpa);
                 defer result_buffer.deinit();
                 const ip = &pt.zcu.intern_pool;
-                result_buffer.writer.print("{f}", .{air.typeOfIndex(@enumFromInt(raw_index), ip).fmt(pt)}) catch return error.OutOfMemory;
+                result_buffer.writer.print("{f}", .{air.typeOfIndex(@enumFromInt(raw_index), ip).fmt(pt.zcu)}) catch return error.OutOfMemory;
                 const result_type = result_buffer.written();
                 if (!zllvmErrorUnionI32ResultText(result_type)) continue;
 
@@ -1812,7 +1812,7 @@ pub const Object = struct {
 
         var result_buffer: std.Io.Writer.Allocating = .init(o.gpa);
         defer result_buffer.deinit();
-        result_buffer.writer.print("{f}", .{Type.fromInterned(fn_info.return_type).fmt(pt)}) catch return error.OutOfMemory;
+        result_buffer.writer.print("{f}", .{Type.fromInterned(fn_info.return_type).fmt(pt.zcu)}) catch return error.OutOfMemory;
         const result_type = try o.gpa.dupe(u8, result_buffer.written());
         errdefer o.gpa.free(result_type);
         if (!zllvmErrorUnionI32ResultText(result_type)) {
@@ -1948,7 +1948,7 @@ pub const Object = struct {
 
         var nominal_buffer: std.Io.Writer.Allocating = .init(o.gpa);
         defer nominal_buffer.deinit();
-        nominal_buffer.writer.print("{f}", .{ty.fmt(pt)}) catch return error.OutOfMemory;
+        nominal_buffer.writer.print("{f}", .{ty.fmt(pt.zcu)}) catch return error.OutOfMemory;
         const nominal = nominal_buffer.written();
 
         var aggregate_buffer: std.Io.Writer.Allocating = .init(o.gpa);
@@ -2071,7 +2071,7 @@ pub const Object = struct {
             type_buffer.writer.writeAll("none") catch return error.OutOfMemory;
         } else {
             const ip = &pt.zcu.intern_pool;
-            type_buffer.writer.print("{f}", .{air.typeOf(operand, ip).fmt(pt)}) catch return error.OutOfMemory;
+            type_buffer.writer.print("{f}", .{air.typeOf(operand, ip).fmt(pt.zcu)}) catch return error.OutOfMemory;
         }
         const type_text = type_buffer.written();
         writer.print("|{s}|{}|{s}|{}|{s}", .{
@@ -2160,7 +2160,7 @@ pub const Object = struct {
         };
         var signature_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
         defer signature_buffer.deinit();
-        signature_buffer.writer.print("{f}", .{zig_fn_ty.fmt(pt)}) catch return error.OutOfMemory;
+        signature_buffer.writer.print("{f}", .{zig_fn_ty.fmt(pt.zcu)}) catch return error.OutOfMemory;
         const signature = signature_buffer.written();
         writer.print("|call_signature|{}|{s}", .{ signature.len, signature }) catch return error.OutOfMemory;
     }
@@ -2178,8 +2178,8 @@ pub const Object = struct {
             const ip = &pt.zcu.intern_pool;
             const ty = Type.fromInterned(ip.indexToKey(ip_index).typeOf());
             writer.print("<{f}, {f}>", .{
-                ty.fmt(pt),
-                Value.fromInterned(ip_index).fmtValue(pt),
+                ty.fmt(pt.zcu),
+                Value.fromInterned(ip_index).fmtValue(pt.zcu),
             }) catch return error.OutOfMemory;
         } else if (operand.toIndexAllowNone()) |index| {
             writer.print("%{}", .{@intFromEnum(index)}) catch return error.OutOfMemory;
@@ -2761,7 +2761,7 @@ pub const Object = struct {
         case_id: []const u8,
         wrapper: []const u8,
         mode: []const u8,
-    ) error{ LinkFailure, OutOfMemory }!void {
+    ) link.Error!void {
         const argv = [_][]const u8{ zllvm_exe, "--emit=ir-writer" };
         const output = try runZllvmCapture(comp, io, &argv, "ir", case_id, wrapper, mode);
         comp.gpa.free(output);
@@ -2778,7 +2778,7 @@ pub const Object = struct {
         case_id: []const u8,
         wrapper: []const u8,
         mode: []const u8,
-    ) error{ LinkFailure, OutOfMemory }!void {
+    ) link.Error!void {
         const diags = &comp.link_diags;
         const gpa = comp.gpa;
         const argv = if (passes) |pipeline| argv: {
@@ -2807,7 +2807,7 @@ pub const Object = struct {
         case_id: []const u8,
         wrapper: []const u8,
         mode: []const u8,
-    ) error{ LinkFailure, OutOfMemory }![]u8 {
+    ) link.Error![]u8 {
         const gpa = comp.gpa;
         const diags = &comp.link_diags;
         const result = std.process.run(gpa, io, .{
