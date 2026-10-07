@@ -1248,10 +1248,11 @@ pub const Object = struct {
                     try writeZllvmAirU32Detail(writer, "bit_width", bit_width);
                 },
                 .load,
-                .intcast,
-                .intcast_safe,
+                .int_cast,
+                .int_cast_safe,
                 .trunc,
-                .bitcast,
+                .bit_cast,
+                .bit_cast_safe,
                 .fpext,
                 .fptrunc,
                 .float_from_int,
@@ -2212,8 +2213,7 @@ pub const Object = struct {
             @setRuntimeSafety(false);
             break :ty_pl inst.data.ty_pl;
         };
-        const interned_ty = ty_pl.ty.toInterned() orelse return null;
-        const result_ty = Type.fromInterned(interned_ty);
+        const result_ty = ty_pl.ty;
         if (result_ty.zigTypeTag(pt.zcu) != .vector) return null;
 
         const mask_len: u32 = @intCast(result_ty.vectorLen(pt.zcu));
@@ -2293,10 +2293,11 @@ pub const Object = struct {
     fn zllvmTypedResultAirTag(tag: Air.Inst.Tag) bool {
         if (tag == .arg or tag == .alloc or zllvmAirBinOpTag(tag)) return true;
         return switch (tag) {
-            .intcast,
-            .intcast_safe,
+            .int_cast,
+            .int_cast_safe,
             .trunc,
-            .bitcast,
+            .bit_cast,
+            .bit_cast_safe,
             .fpext,
             .fptrunc,
             .float_from_int,
