@@ -2361,7 +2361,11 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 comp.emit_llvm_ir != null or
                 comp.emit_llvm_bc != null or
                 comp.verbose_llvm_ir != null or
-                comp.verbose_llvm_bc != null))
+                comp.verbose_llvm_bc != null or
+                comp.environ_map.get("ZLLVM_AIR_EXPORT_PATH") != null or
+                comp.environ_map.get("ZLLVM_MARKER_PATH") != null or
+                comp.environ_map.get("ZIG_USE_ZLLVM_OBJECT") != null or
+                comp.environ_map.get("ZIG_USE_ZLLVM_IR_WRITER") != null))
         {
             if (opt_zcu) |zcu| {
                 dev.check(.llvm_backend);

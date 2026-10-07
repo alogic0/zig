@@ -372,6 +372,15 @@ pub const Object = struct {
 
         try o.writeZllvmAirExport(io);
         if (try o.emitZllvmIrWriterObject(io, options)) return;
+        if (options.bin_path == null and
+            options.asm_path == null and
+            options.post_ir_path == null and
+            options.post_bc_path == null and
+            options.pre_ir_path == null and
+            options.pre_bc_path == null)
+        {
+            return;
+        }
 
         {
             if (o.errors_len_variable != .none) {
