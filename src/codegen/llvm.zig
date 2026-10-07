@@ -1234,7 +1234,7 @@ pub const Object = struct {
                 .union_init => {
                     const ty_pl = datas[raw_index].ty_pl;
                     const union_init = air.extraData(Air.UnionInit, ty_pl.payload).data;
-                    const union_ty = ty_pl.ty.toType();
+                    const union_ty = ty_pl.ty;
                     const bit_width: u32 = if (union_ty.unionTagTypeRuntime(pt.zcu)) |tag_ty|
                         @intCast(tag_ty.bitSize(pt.zcu))
                     else
@@ -1287,7 +1287,7 @@ pub const Object = struct {
                     writer.print("|3", .{}) catch return error.OutOfMemory;
                     try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
                     try writeZllvmAirStringDetail(writer, "union_tag_contract", "zllvm-union-tag-facts-v1");
-                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.toType().bitSize(pt.zcu)));
+                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.bitSize(pt.zcu)));
                 },
                 .byte_swap => {
                     const ty_op = datas[raw_index].ty_op;
@@ -1296,7 +1296,7 @@ pub const Object = struct {
                     writer.print("|3", .{}) catch return error.OutOfMemory;
                     try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
                     try writeZllvmAirStringDetail(writer, "byte_swap_contract", "zllvm-byte-swap-v1");
-                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.toType().bitSize(pt.zcu)));
+                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.bitSize(pt.zcu)));
                 },
                 .clz => {
                     const ty_op = datas[raw_index].ty_op;
@@ -1315,7 +1315,7 @@ pub const Object = struct {
                     } else {
                         try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
                         try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
-                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.zigTypeTag(pt.zcu)));
                     }
                 },
                 .ctz => {
@@ -1335,7 +1335,7 @@ pub const Object = struct {
                     } else {
                         try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
                         try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
-                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.zigTypeTag(pt.zcu)));
                     }
                 },
                 .popcount => {
@@ -1355,7 +1355,7 @@ pub const Object = struct {
                     } else {
                         try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
                         try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
-                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.zigTypeTag(pt.zcu)));
                     }
                 },
                 .bit_reverse => {
@@ -1375,7 +1375,7 @@ pub const Object = struct {
                     } else {
                         try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
                         try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
-                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.zigTypeTag(pt.zcu)));
                     }
                 },
                 .abs => {
@@ -1390,12 +1390,12 @@ pub const Object = struct {
                     try writeZllvmAirStringDetail(writer, "abs_contract", "zllvm-abs-v1");
                     if (is_integer_operand) {
                         const operand_info = operand_ty.intInfo(pt.zcu);
-                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.toType().bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.bitSize(pt.zcu)));
                         try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
                     } else {
                         try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
                         try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
-                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.zigTypeTag(pt.zcu)));
                     }
                 },
                 .neg => {
@@ -1434,12 +1434,12 @@ pub const Object = struct {
                     try writeZllvmAirStringDetail(writer, "error_set_has_value_contract", "zllvm-error-set-has-value-v1");
                     var error_set_type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
                     defer error_set_type_buffer.deinit();
-                    error_set_type_buffer.writer.print("{f}", .{ty_op.ty.toType().fmt(pt.zcu)}) catch return error.OutOfMemory;
+                    error_set_type_buffer.writer.print("{f}", .{ty_op.ty.fmt(pt.zcu)}) catch return error.OutOfMemory;
                     try writeZllvmAirStringDetail(writer, "error_set_type", error_set_type_buffer.written());
                 },
                 .splat => {
                     const ty_op = datas[raw_index].ty_op;
-                    const result_ty = ty_op.ty.toType();
+                    const result_ty = ty_op.ty;
                     const operand_ty = air.typeOf(ty_op.operand, ip);
                     const is_vector_result = result_ty.zigTypeTag(pt.zcu) == .vector;
                     writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
