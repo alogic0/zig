@@ -154,6 +154,15 @@ pub const Object = struct {
     /// Values for `@llvm.used`.
     used: std.ArrayList(Builder.Constant),
 
+    /// Versioned compiler-owned AIR records captured while `updateFunc` still
+    /// has access to AIR and Liveness. Emitted only when
+    /// `ZLLVM_AIR_EXPORT_PATH` is set.
+    zllvm_air_export: std.Io.Writer.Allocating,
+    zllvm_air_function_count: usize,
+    zllvm_aggregate_layout_facts: std.Io.Writer.Allocating,
+    zllvm_aggregate_layout_fact_types: std.AutoHashMapUnmanaged(InternPool.Index, void),
+    zllvm_error_union_call_facts: std.Io.Writer.Allocating,
+
     pub const Ptr = if (@import("../dev.zig").env.supports(.llvm_backend)) *Object else noreturn;
 
     const TypeMap = std.AutoHashMapUnmanaged(InternPool.Index, Builder.Type);
@@ -253,6 +262,11 @@ pub const Object = struct {
             .error_name_table = .none,
             .errors_len_variable = .none,
             .used = .empty,
+            .zllvm_air_export = .init(gpa),
+            .zllvm_air_function_count = 0,
+            .zllvm_aggregate_layout_facts = .init(gpa),
+            .zllvm_aggregate_layout_fact_types = .empty,
+            .zllvm_error_union_call_facts = .init(gpa),
         };
         return obj;
     }
@@ -271,6 +285,10 @@ pub const Object = struct {
         o.enum_tag_name_map.deinit(gpa);
         o.named_enum_map.deinit(gpa);
         o.type_map.deinit(gpa);
+        o.zllvm_air_export.deinit();
+        o.zllvm_aggregate_layout_facts.deinit();
+        o.zllvm_aggregate_layout_fact_types.deinit(o.gpa);
+        o.zllvm_error_union_call_facts.deinit();
         o.builder.deinit();
         o.* = undefined;
     }
@@ -351,6 +369,9 @@ pub const Object = struct {
         const comp = zcu.comp;
         const io = comp.io;
         const diags = &comp.link_diags;
+
+        try o.writeZllvmAirExport(io);
+        if (try o.emitZllvmIrWriterObject(io, options)) return;
 
         {
             if (o.errors_len_variable != .none) {
@@ -724,6 +745,2108 @@ pub const Object = struct {
         }
     }
 
+    fn emitZllvmIrWriterObject(
+        o: *Object,
+        io: std.Io,
+        options: EmitOptions,
+    ) error{ LinkFailure, OutOfMemory }!bool {
+        const zcu = o.zcu;
+        const comp = zcu.comp;
+        const diags = &comp.link_diags;
+        const environ = comp.environ_map;
+        if (!envFlag(environ, "ZIG_USE_ZLLVM_IR_WRITER")) return false;
+
+        const bin_path = options.bin_path orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires object emission", .{});
+        if (options.asm_path != null)
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 does not support simultaneous assembly emission", .{});
+        if (options.lto != .none)
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 does not support LTO object emission", .{});
+
+        const target = &comp.root_mod.resolved_target.result;
+        if (target.cpu.arch != .x86_64 or target.os.tag != .linux) {
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 only supports x86_64 Linux object emission; target={s}", .{
+                o.builder.target_triple.slice(&o.builder).?,
+            });
+        }
+
+        const pipeline = environ.get("ZLLVM_PIPELINE") orelse "preopt";
+        if (!std.mem.eql(u8, pipeline, "preopt")) {
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_PIPELINE=preopt", .{});
+        }
+        const writer_mode = environ.get("ZLLVM_IR_WRITER_MODE") orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_IR_WRITER_MODE=external", .{});
+        if (!std.mem.eql(u8, writer_mode, "external")) {
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 supports only ZLLVM_IR_WRITER_MODE=external; got {s}", .{writer_mode});
+        }
+        const mode = environ.get("ZLLVM_ZIG_MODE") orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_ZIG_MODE", .{});
+        const passes = zllvmAcceptedPipelineForMode(mode) orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 unsupported Zig mode: {s}", .{mode});
+        const case_id = environ.get("ZLLVM_CASE_ID") orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_CASE_ID", .{});
+        const wrapper = environ.get("ZLLVM_WRAPPER") orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_WRAPPER", .{});
+        const ir_path = environ.get("ZLLVM_IR_PATH") orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_IR_PATH", .{});
+        const zllvm_exe = environ.get("ZLLVM_EXE") orelse
+            return diags.fail("ZIG_USE_ZLLVM_IR_WRITER=1 requires ZLLVM_EXE=/path/to/z_llvm", .{});
+
+        const gpa = comp.gpa;
+        const optimized_ir_path = try std.fmt.allocPrint(gpa, "{s}.zllvm.writer.optimized.ll", .{bin_path});
+        defer gpa.free(optimized_ir_path);
+
+        if (isZllvmSourceOwnedDispatch(environ)) {
+            try o.writeZllvmSourceOwnedSemanticDescriptor(io, wrapper, mode);
+        }
+        try runZllvmIrWriterEmitIr(comp, io, zllvm_exe, case_id, wrapper, mode);
+        try runZllvmIrWriterCommand(comp, io, zllvm_exe, passes, ir_path, optimized_ir_path, "optimizer", case_id, wrapper, mode);
+        try runZllvmIrWriterCommand(comp, io, zllvm_exe, null, optimized_ir_path, bin_path, "object", case_id, wrapper, mode);
+        try o.writeZllvmIrWriterMarker(io, ir_path, bin_path, case_id, wrapper, mode, passes, writer_mode);
+        return true;
+    }
+
+    fn writeZllvmIrWriterMarker(
+        o: *Object,
+        io: std.Io,
+        ir_path: []const u8,
+        object_path: []const u8,
+        case_id: []const u8,
+        wrapper: []const u8,
+        mode: []const u8,
+        passes: []const u8,
+        writer_mode: []const u8,
+    ) error{ LinkFailure, OutOfMemory }!void {
+        const comp = o.zcu.comp;
+        const diags = &comp.link_diags;
+        const marker_path = comp.environ_map.get("ZLLVM_MARKER_PATH") orelse return;
+        var file = Io.Dir.cwd().createFile(io, marker_path, .{}) catch |err|
+            return diags.fail("failed to create z_llvm IR writer marker '{s}': {t}", .{ marker_path, err });
+        defer file.close(io);
+
+        var buffer: [1024]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        writer.interface.print(
+            "pipeline=preopt zllvm_passes={s} target=x86_64-unknown-linux-gnu zig_target={s} object={s} ir={s} case_id={s} wrapper={s} mode={s} ir_writer=external ir_writer_mode={s}\n",
+            .{
+                passes,
+                o.builder.target_triple.slice(&o.builder).?,
+                object_path,
+                ir_path,
+                case_id,
+                wrapper,
+                mode,
+                writer_mode,
+            },
+        ) catch |err|
+            return diags.fail("failed to write z_llvm IR writer marker '{s}': {t}", .{ marker_path, err });
+        writer.interface.flush() catch |err|
+            return diags.fail("failed to flush z_llvm IR writer marker '{s}': {t}", .{ marker_path, err });
+    }
+
+    fn isZllvmSourceOwnedDispatch(environ: *const std.process.Environ.Map) bool {
+        const dispatch = environ.get("ZLLVM_IR_WRITER_DISPATCH") orelse return false;
+        return std.mem.eql(u8, dispatch, "source-owned");
+    }
+
+    fn writeZllvmSourceOwnedSemanticDescriptor(
+        o: *Object,
+        io: std.Io,
+        wrapper: []const u8,
+        mode: []const u8,
+    ) error{ LinkFailure, OutOfMemory }!void {
+        const comp = o.zcu.comp;
+        const diags = &comp.link_diags;
+        const environ = comp.environ_map;
+        const descriptor_path = environ.get("ZLLVM_SEMANTIC_DESCRIPTOR_PATH") orelse
+            return diags.fail("ZLLVM_IR_WRITER_DISPATCH=source-owned requires ZLLVM_SEMANTIC_DESCRIPTOR_PATH", .{});
+        const source_fixture = environ.get("ZLLVM_SOURCE_FIXTURE") orelse "-";
+        const source_tag_env_present = environ.get("ZLLVM_SOURCE_TAG") != null;
+        const target = o.builder.target_triple.slice(&o.builder) orelse "-";
+        const source_facts = collectZllvmCompilerFacts(o);
+
+        var file = Io.Dir.cwd().createFile(io, descriptor_path, .{}) catch |err|
+            return diags.fail("failed to create z_llvm source fact stream '{s}': {t}", .{ descriptor_path, err });
+        defer file.close(io);
+
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        writer.interface.print(
+            \\zllvm-source-facts-v1
+            \\facts_contract_version=1
+            \\facts_source=zig-compile-context
+            \\facts_emitter=patched-zig-hook
+            \\facts_payload=generic-compiler-facts
+            \\root_source={s}
+            \\wrapper={s}
+            \\mode={s}
+            \\target={s}
+            \\fixture={s}
+            \\source_tag={s}
+            \\source_tag_env_present={s}
+            \\fact=module|root_source|{s}
+            \\fact=module|mode|{s}
+            \\fact=module|target|{s}
+            \\fact=function_count|{}
+            \\fact=block_count|{}
+            \\fact=instruction_count|{}
+            \\fact=global_count|{}
+            \\fact=tls_global_count|{}
+            \\fact=main_function_name|{s}
+            \\fact=main_return_type|{f}
+            \\fact=main_param_count|{}
+            \\fact=capability|functions|compiler-context
+            \\fact=capability|params|compiler-context-llvm-builder
+            \\fact=capability|return-types|compiler-context-llvm-builder
+            \\fact=capability|blocks|compiler-context-llvm-builder
+            \\fact=capability|instruction-categories|compiler-context-llvm-builder
+            \\fact=capability|globals|compiler-context-llvm-builder
+            \\fact=capability|tls|compiler-context-llvm-builder
+            \\fact=capability|calls|compiler-context-llvm-builder
+            \\fact=capability|atomics|compiler-context-llvm-builder
+            \\fact=capability|inline-asm|unavailable-at-object-emit
+            \\
+        , .{
+            o.zcu.main_mod.root_src_path,
+            wrapper,
+            mode,
+            target,
+            source_fixture,
+            "-",
+            if (source_tag_env_present) "present" else "not-present",
+            o.zcu.main_mod.root_src_path,
+            mode,
+            target,
+            source_facts.function_count,
+            source_facts.block_count,
+            source_facts.instruction_count,
+            source_facts.global_count,
+            source_facts.tls_global_count,
+            source_facts.main_function_name,
+            source_facts.main_return_type.fmt(&o.builder, .percent),
+            source_facts.main_param_count,
+        }) catch |err|
+            return diags.fail("failed to write z_llvm source fact stream '{s}': {t}", .{ descriptor_path, err });
+        writeZllvmFunctionFacts(&writer.interface, o) catch |err|
+            return diags.fail("failed to write z_llvm function facts '{s}': {t}", .{ descriptor_path, err });
+        writeZllvmInstructionCategoryFacts(&writer.interface, source_facts) catch |err|
+            return diags.fail("failed to write z_llvm instruction category facts '{s}': {t}", .{ descriptor_path, err });
+        writer.interface.flush() catch |err|
+            return diags.fail("failed to flush z_llvm source fact stream '{s}': {t}", .{ descriptor_path, err });
+    }
+
+    fn writeZllvmAirExport(
+        o: *Object,
+        io: std.Io,
+    ) error{ LinkFailure, OutOfMemory }!void {
+        const comp = o.zcu.comp;
+        const diags = &comp.link_diags;
+        const export_path = comp.environ_map.get("ZLLVM_AIR_EXPORT_PATH") orelse return;
+        const target = o.builder.target_triple.slice(&o.builder) orelse "-";
+        const root_source = o.zcu.main_mod.root_src_path;
+        const wrapper = comp.environ_map.get("ZLLVM_WRAPPER") orelse root_source;
+        const mode = @tagName(comp.root_mod.optimize_mode);
+
+        var file = Io.Dir.cwd().createFile(io, export_path, .{}) catch |err|
+            return diags.fail("failed to create z_llvm AIR export '{s}': {t}", .{ export_path, err });
+        defer file.close(io);
+
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        writer.interface.print(
+            \\zllvm-air-export-v1
+            \\contract_version=1
+            \\payload=zig-air-print-v1
+            \\producer=patched-zig-llvm-update-func
+            \\root_source={s}
+            \\wrapper={s}
+            \\mode={s}
+            \\target={s}
+            \\function_count={}
+            \\global_count={}
+            \\
+        , .{
+            root_source,
+            wrapper,
+            mode,
+            target,
+            o.zllvm_air_function_count,
+            o.builder.variables.items.len,
+        }) catch |err|
+            return diags.fail("failed to write z_llvm AIR export header '{s}': {t}", .{ export_path, err });
+
+        for (o.builder.variables.items, 0..) |variable, variable_i| {
+            const variable_index: Builder.Variable.Index = @enumFromInt(variable_i);
+            const global_index = variable_index.ptrConst(&o.builder).global;
+            const name = global_index.name(&o.builder).slice(&o.builder) orelse "";
+            var type_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+            defer type_buffer.deinit();
+            type_buffer.writer.print("{f}", .{variable_index.typeOf(&o.builder).fmt(&o.builder, .percent)}) catch
+                return error.OutOfMemory;
+            const type_text = type_buffer.written();
+            var initializer_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+            defer initializer_buffer.deinit();
+            if (variable.init == .no_init) {
+                initializer_buffer.writer.writeAll("-") catch return error.OutOfMemory;
+            } else {
+                initializer_buffer.writer.print("{f}", .{
+                    variable.init.fmt(&o.builder, .{}),
+                }) catch return error.OutOfMemory;
+            }
+            const initializer_text = initializer_buffer.written();
+            writer.interface.print(
+                "global_begin\nname_bytes={}\n{s}\ntype_bytes={}\n{s}\nthread_local={s}\nconstant={s}\ninitializer_bytes={}\n{s}\nglobal_end\n",
+                .{
+                    name.len,
+                    name,
+                    type_text.len,
+                    type_text,
+                    @tagName(variable.thread_local),
+                    if (variable.mutability == .constant) "true" else "false",
+                    initializer_text.len,
+                    initializer_text,
+                },
+            ) catch |err|
+                return diags.fail("failed to write z_llvm AIR export global '{s}': {t}", .{ export_path, err });
+        }
+
+        const aggregate_layout_facts = o.zllvm_aggregate_layout_facts.written();
+        if (aggregate_layout_facts.len != 0) {
+            writer.interface.print(
+                "aggregate_layout_facts_bytes={}\n{s}\n",
+                .{ aggregate_layout_facts.len, aggregate_layout_facts },
+            ) catch |err|
+                return diags.fail("failed to write z_llvm aggregate layout facts '{s}': {t}", .{ export_path, err });
+        }
+        const error_union_call_facts = o.zllvm_error_union_call_facts.written();
+        if (error_union_call_facts.len != 0) {
+            writer.interface.print(
+                "error_union_call_facts_bytes={}\n{s}\n",
+                .{ error_union_call_facts.len, error_union_call_facts },
+            ) catch |err|
+                return diags.fail("failed to write z_llvm error-union call facts '{s}': {t}", .{ export_path, err });
+        }
+
+        writer.interface.writeAll(o.zllvm_air_export.written()) catch |err|
+            return diags.fail("failed to write z_llvm AIR function records '{s}': {t}", .{ export_path, err });
+        writer.interface.flush() catch |err|
+            return diags.fail("failed to flush z_llvm AIR export '{s}': {t}", .{ export_path, err });
+    }
+
+    fn captureZllvmAirFunction(
+        o: *Object,
+        pt: Zcu.PerThread,
+        function_name: []const u8,
+        function_type: Type,
+        air: *const Air,
+        liveness: *const ?Air.Liveness,
+    ) error{OutOfMemory}!void {
+        if (o.zcu.comp.environ_map.get("ZLLVM_AIR_EXPORT_PATH") == null) return;
+
+        if (o.zcu.comp.environ_map.get("ZLLVM_DISABLE_AGGREGATE_LAYOUT_FACTS") == null) {
+            try o.captureZllvmAggregateLayoutFacts(pt, function_type, air);
+        }
+        try o.captureZllvmErrorUnionCallFacts(pt, function_name, function_type, air);
+
+        var type_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer type_buffer.deinit();
+        type_buffer.writer.print("{f}", .{function_type.fmt(pt)}) catch return error.OutOfMemory;
+
+        var air_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer air_buffer.deinit();
+        air.write(&air_buffer.writer, pt, liveness.*) catch return error.OutOfMemory;
+
+        var structured_air_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer structured_air_buffer.deinit();
+        try writeZllvmStructuredAir(&structured_air_buffer.writer, pt, air);
+
+        var structured_air_v2_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer structured_air_v2_buffer.deinit();
+        try writeZllvmStructuredAirV2(&structured_air_v2_buffer.writer, pt, air);
+
+        const type_text = type_buffer.written();
+        const air_text = air_buffer.written();
+        const structured_air_text = structured_air_buffer.written();
+        const structured_air_v2_text = structured_air_v2_buffer.written();
+        o.zllvm_air_export.writer.print(
+            "function_begin\nname_bytes={}\n{s}\ntype_bytes={}\n{s}\ninstruction_count={}\nmain_body_count={}\nliveness={s}\nair_bytes={}\n{s}\nstructured_air_bytes={}\n{s}\nstructured_air_v2_bytes={}\n{s}\nfunction_end\n",
+            .{
+                function_name.len,
+                function_name,
+                type_text.len,
+                type_text,
+                air.instructions.len,
+                air.getMainBody().len,
+                if (liveness.* != null) "present" else "absent",
+                air_text.len,
+                air_text,
+                structured_air_text.len,
+                structured_air_text,
+                structured_air_v2_text.len,
+                structured_air_v2_text,
+            },
+        ) catch return error.OutOfMemory;
+        o.zllvm_air_function_count += 1;
+    }
+
+    fn writeZllvmStructuredAir(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        air: *const Air,
+    ) error{OutOfMemory}!void {
+        _ = pt;
+        writer.print("structured_air-v1\n", .{}) catch return error.OutOfMemory;
+        const main_body = air.getMainBody();
+        try writeZllvmAirBody(writer, "main", null, main_body);
+
+        const tags = air.instructions.items(.tag);
+        for (tags, 0..) |tag, raw_index| {
+            const type_text = "-";
+            writer.print(
+                "inst|{}|{s}|{}|{s}\n",
+                .{ raw_index, @tagName(tag), type_text.len, type_text },
+            ) catch return error.OutOfMemory;
+        }
+        try writeZllvmReachableAirBodies(writer, air, main_body);
+        writer.print("structured_air_end\n", .{}) catch return error.OutOfMemory;
+    }
+
+    fn writeZllvmStructuredAirV2(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        air: *const Air,
+    ) error{OutOfMemory}!void {
+        writer.print("structured_air-v2\n", .{}) catch return error.OutOfMemory;
+        const tags = air.instructions.items(.tag);
+        const datas = air.instructions.items(.data);
+        for (tags, 0..) |tag, raw_index| {
+            const inst: Air.Inst.Index = @enumFromInt(raw_index);
+            const ip = &pt.zcu.intern_pool;
+            var result_type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+            defer result_type_buffer.deinit();
+            if (zllvmStaticAirResultType(tag)) |static_result_type| {
+                result_type_buffer.writer.writeAll(static_result_type) catch return error.OutOfMemory;
+            } else if (tag == .shuffle_one) {
+                if (zllvmTryUnwrapShuffleOne(pt, air, inst)) |shuffle| {
+                    result_type_buffer.writer.print("{f}", .{shuffle.result_ty.fmt(pt)}) catch return error.OutOfMemory;
+                } else {
+                    result_type_buffer.writer.writeAll("typed-result") catch return error.OutOfMemory;
+                }
+            } else if (zllvmTypedResultAirTag(tag)) {
+                result_type_buffer.writer.print("{f}", .{air.typeOfIndex(inst, ip).fmt(pt)}) catch return error.OutOfMemory;
+            } else {
+                result_type_buffer.writer.writeAll("typed-result") catch return error.OutOfMemory;
+            }
+            const result_type = result_type_buffer.written();
+            writer.print(
+                "typed_inst|{}|{s}|{}|{s}|",
+                .{ raw_index, @tagName(tag), result_type.len, result_type },
+            ) catch return error.OutOfMemory;
+            if (zllvmAirBinOpTag(tag)) {
+                const bin_op = datas[raw_index].bin_op;
+                writer.print("bin_op|2", .{}) catch return error.OutOfMemory;
+                try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.lhs);
+                try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.rhs);
+                writer.print("|2", .{}) catch return error.OutOfMemory;
+                try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", bin_op.lhs);
+                try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand1_text", bin_op.rhs);
+            } else switch (tag) {
+                .arg => writer.print("arg|0", .{}) catch return error.OutOfMemory,
+                .alloc => {
+                    const pointer_ty = air.typeOfIndex(inst, ip);
+                    if (pointer_ty.zigTypeTag(pt.zcu) == .pointer) {
+                        const allocated_ty = pointer_ty.childType(pt.zcu);
+                        writer.print("alloc|0|1", .{}) catch return error.OutOfMemory;
+                        var allocated_type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+                        defer allocated_type_buffer.deinit();
+                        allocated_type_buffer.writer.print("{f}", .{allocated_ty.fmt(pt)}) catch return error.OutOfMemory;
+                        try writeZllvmAirStringDetail(writer, "allocated_type", allocated_type_buffer.written());
+                    } else {
+                        writer.print("alloc|0|0", .{}) catch return error.OutOfMemory;
+                    }
+                },
+                .br => {
+                    const br = datas[raw_index].br;
+                    writer.print("br|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirControlOperand(writer, "block", @intFromEnum(br.block_inst), "block");
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", br.operand);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand1_text", br.operand);
+                },
+                .cond_br => {
+                    const cond_br = air.unwrapCondBr(inst);
+                    writer.print("cond_br|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", cond_br.condition);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", cond_br.condition);
+                },
+                .repeat => {
+                    const repeat = datas[raw_index].repeat;
+                    writer.print("repeat|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirControlOperand(writer, "loop", @intFromEnum(repeat.loop_inst), "loop");
+                },
+                .call,
+                .call_always_tail,
+                .call_never_tail,
+                .call_never_inline,
+                => {
+                    const air_call = air.unwrapCall(inst);
+                    writer.print("call|{}", .{air_call.args.len + 1}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "callee", air_call.callee);
+                    for (air_call.args) |arg| try writeZllvmAirTypedOperand(writer, pt, air, "arg", arg);
+                    writer.print("|{}", .{air_call.args.len + 2}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "callee_text", air_call.callee);
+                    for (air_call.args, 0..) |arg, arg_index| {
+                        var key_buffer: [32]u8 = undefined;
+                        const key = std.fmt.bufPrint(&key_buffer, "operand{}_text", .{arg_index + 1}) catch return error.OutOfMemory;
+                        try writeZllvmAirTypedOperandTextDetail(writer, pt, key, arg);
+                    }
+                    try writeZllvmAirCallSignatureDetail(writer, pt, air, air_call.callee);
+                },
+                .ret, .ret_safe => {
+                    writer.print("un_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", datas[raw_index].un_op);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", datas[raw_index].un_op);
+                },
+                .store, .store_safe => {
+                    const bin_op = datas[raw_index].bin_op;
+                    writer.print("store|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.lhs);
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.rhs);
+                    writer.print("|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", bin_op.lhs);
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand1_text", bin_op.rhs);
+                },
+                .set_union_tag => {
+                    const bin_op = datas[raw_index].bin_op;
+                    const tag_index = zllvmUnionTagFieldIndex(pt, air, bin_op.lhs, bin_op.rhs);
+                    writer.print("bin_op|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.lhs);
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.rhs);
+                    writer.print("|{}", .{4 + @as(usize, @intFromBool(tag_index != null))}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", bin_op.lhs);
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand1_text", bin_op.rhs);
+                    try writeZllvmAirStringDetail(writer, "union_tag_contract", "zllvm-union-tag-facts-v1");
+                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(air.typeOf(bin_op.rhs, ip).bitSize(pt.zcu)));
+                    if (tag_index) |index| try writeZllvmAirU32Detail(writer, "tag_index", index);
+                },
+                .union_init => {
+                    const ty_pl = datas[raw_index].ty_pl;
+                    const union_init = air.extraData(Air.UnionInit, ty_pl.payload).data;
+                    const union_ty = ty_pl.ty.toType();
+                    const bit_width: u32 = if (union_ty.unionTagTypeRuntime(pt.zcu)) |tag_ty|
+                        @intCast(tag_ty.bitSize(pt.zcu))
+                    else
+                        0;
+                    writer.print("ty_pl|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", union_init.init);
+                    writer.print("|4", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", union_init.init);
+                    try writeZllvmAirStringDetail(writer, "union_tag_contract", "zllvm-union-tag-facts-v1");
+                    try writeZllvmAirU32Detail(writer, "field_index", union_init.field_index);
+                    try writeZllvmAirU32Detail(writer, "bit_width", bit_width);
+                },
+                .load,
+                .intcast,
+                .intcast_safe,
+                .trunc,
+                .bitcast,
+                .fpext,
+                .fptrunc,
+                .float_from_int,
+                .int_from_float,
+                .int_from_float_safe,
+                .addrspace_cast,
+                .optional_payload,
+                .optional_payload_ptr,
+                .wrap_optional,
+                .unwrap_errunion_payload,
+                .unwrap_errunion_err,
+                .unwrap_errunion_payload_ptr,
+                .unwrap_errunion_err_ptr,
+                .wrap_errunion_payload,
+                .wrap_errunion_err,
+                .slice_len,
+                .slice_ptr,
+                .ptr_slice_len_ptr,
+                .ptr_slice_ptr_ptr,
+                .array_to_slice,
+                => {
+                    const ty_op = datas[raw_index].ty_op;
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                },
+                .get_union_tag => {
+                    const ty_op = datas[raw_index].ty_op;
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|3", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "union_tag_contract", "zllvm-union-tag-facts-v1");
+                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.toType().bitSize(pt.zcu)));
+                },
+                .byte_swap => {
+                    const ty_op = datas[raw_index].ty_op;
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|3", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "byte_swap_contract", "zllvm-byte-swap-v1");
+                    try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.toType().bitSize(pt.zcu)));
+                },
+                .clz => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const operand_ty = air.typeOf(ty_op.operand, ip);
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    const is_integer_operand = operand_ty.isAbiInt(pt.zcu);
+                    const detail_count: usize = if (is_integer_operand) 4 else 5;
+                    writer.print("|{}", .{detail_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "clz_contract", "zllvm-clz-v1");
+                    if (is_integer_operand) {
+                        const operand_info = operand_ty.intInfo(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(operand_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                    }
+                },
+                .ctz => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const operand_ty = air.typeOf(ty_op.operand, ip);
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    const is_integer_operand = operand_ty.isAbiInt(pt.zcu);
+                    const detail_count: usize = if (is_integer_operand) 4 else 5;
+                    writer.print("|{}", .{detail_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "ctz_contract", "zllvm-ctz-v1");
+                    if (is_integer_operand) {
+                        const operand_info = operand_ty.intInfo(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(operand_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                    }
+                },
+                .popcount => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const operand_ty = air.typeOf(ty_op.operand, ip);
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    const is_integer_operand = operand_ty.isAbiInt(pt.zcu);
+                    const detail_count: usize = if (is_integer_operand) 4 else 5;
+                    writer.print("|{}", .{detail_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "popcount_contract", "zllvm-popcount-v1");
+                    if (is_integer_operand) {
+                        const operand_info = operand_ty.intInfo(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(operand_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                    }
+                },
+                .bit_reverse => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const operand_ty = air.typeOf(ty_op.operand, ip);
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    const is_integer_operand = operand_ty.isAbiInt(pt.zcu);
+                    const detail_count: usize = if (is_integer_operand) 4 else 5;
+                    writer.print("|{}", .{detail_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "bit_reverse_contract", "zllvm-bit-reverse-v1");
+                    if (is_integer_operand) {
+                        const operand_info = operand_ty.intInfo(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(operand_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                    }
+                },
+                .abs => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const operand_ty = air.typeOf(ty_op.operand, ip);
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    const is_integer_operand = operand_ty.isAbiInt(pt.zcu);
+                    const detail_count: usize = if (is_integer_operand) 4 else 5;
+                    writer.print("|{}", .{detail_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "abs_contract", "zllvm-abs-v1");
+                    if (is_integer_operand) {
+                        const operand_info = operand_ty.intInfo(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(ty_op.ty.toType().bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "non-integer");
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_integer", 1);
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(ty_op.ty.toType().zigTypeTag(pt.zcu)));
+                    }
+                },
+                .neg => {
+                    const operand = datas[raw_index].un_op;
+                    const operand_ty = air.typeOf(operand, ip);
+                    const result_ty = air.typeOfIndex(inst, ip);
+                    writer.print("un_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", operand);
+                    const operand_tag = operand_ty.zigTypeTag(pt.zcu);
+                    const is_integer_operand = operand_ty.isAbiInt(pt.zcu);
+                    const is_float_operand = operand_tag == .float;
+                    const detail_count: usize = if (is_integer_operand) 5 else if (is_float_operand) 4 else 5;
+                    writer.print("|{}", .{detail_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", operand);
+                    try writeZllvmAirStringDetail(writer, "neg_contract", "zllvm-neg-v1");
+                    if (is_integer_operand) {
+                        const operand_info = operand_ty.intInfo(pt.zcu);
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "integer");
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(operand_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "operand_signed", @intFromBool(operand_info.signedness == .signed));
+                    } else if (is_float_operand) {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "float");
+                        try writeZllvmAirU32Detail(writer, "bit_width", @intCast(operand_ty.bitSize(pt.zcu)));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_kind", "unsupported");
+                        try writeZllvmAirU32Detail(writer, "unsupported_operand", 1);
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(result_ty.zigTypeTag(pt.zcu)));
+                    }
+                },
+                .error_set_has_value => {
+                    const ty_op = datas[raw_index].ty_op;
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|3", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "error_set_has_value_contract", "zllvm-error-set-has-value-v1");
+                    var error_set_type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+                    defer error_set_type_buffer.deinit();
+                    error_set_type_buffer.writer.print("{f}", .{ty_op.ty.toType().fmt(pt)}) catch return error.OutOfMemory;
+                    try writeZllvmAirStringDetail(writer, "error_set_type", error_set_type_buffer.written());
+                },
+                .splat => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const result_ty = ty_op.ty.toType();
+                    const operand_ty = air.typeOf(ty_op.operand, ip);
+                    const is_vector_result = result_ty.zigTypeTag(pt.zcu) == .vector;
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|{}", .{if (is_vector_result) @as(usize, 6) else @as(usize, 3)}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirStringDetail(writer, "splat_contract", "zllvm-splat-v1");
+                    if (is_vector_result) {
+                        const elem_ty = result_ty.childType(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "vector_len", @intCast(result_ty.vectorLen(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "elem_bit_width", @intCast(elem_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "elem_type", @tagName(elem_ty.zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "operand_type", @tagName(operand_ty.zigTypeTag(pt.zcu)));
+                    } else {
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_vector", 1);
+                    }
+                },
+                .reduce, .reduce_optimized => {
+                    const reduce = datas[raw_index].reduce;
+                    const operand_ty = air.typeOf(reduce.operand, ip);
+                    const is_vector_operand = operand_ty.zigTypeTag(pt.zcu) == .vector;
+                    writer.print("reduce|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", reduce.operand);
+                    writer.print("|{}", .{if (is_vector_operand) @as(usize, 7) else @as(usize, 4)}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", reduce.operand);
+                    try writeZllvmAirStringDetail(writer, "reduce_contract", "zllvm-reduce-v1");
+                    try writeZllvmAirStringDetail(writer, "reduce_operation", @tagName(reduce.operation));
+                    if (is_vector_operand) {
+                        const elem_ty = operand_ty.childType(pt.zcu);
+                        try writeZllvmAirU32Detail(writer, "vector_len", @intCast(operand_ty.vectorLen(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "elem_bit_width", @intCast(elem_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "elem_type", @tagName(elem_ty.zigTypeTag(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "result_type", @tagName(air.typeOfIndex(inst, ip).zigTypeTag(pt.zcu)));
+                    } else {
+                        try writeZllvmAirStringDetail(writer, "operand_type", @tagName(operand_ty.zigTypeTag(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "unsupported_non_vector", 1);
+                    }
+                },
+                .shuffle_one => {
+                    if (zllvmTryUnwrapShuffleOne(pt, air, inst)) |shuffle| {
+                        const result_ty = shuffle.result_ty;
+                        const elem_ty = result_ty.childType(pt.zcu);
+                        var details_count: usize = 5 + shuffle.mask.len;
+                        for (shuffle.mask) |raw_mask| {
+                            switch (raw_mask.unwrap()) {
+                                .elem => {},
+                                .value => details_count += 1,
+                            }
+                        }
+                        writer.print("shuffle_one|1", .{}) catch return error.OutOfMemory;
+                        try writeZllvmAirTypedOperand(writer, pt, air, "ref", shuffle.operand);
+                        writer.print("|{}", .{details_count}) catch return error.OutOfMemory;
+                        try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", shuffle.operand);
+                        try writeZllvmAirStringDetail(writer, "shuffle_one_contract", "zllvm-shuffle-one-v1");
+                        try writeZllvmAirU32Detail(writer, "vector_len", @intCast(result_ty.vectorLen(pt.zcu)));
+                        try writeZllvmAirU32Detail(writer, "elem_bit_width", @intCast(elem_ty.bitSize(pt.zcu)));
+                        try writeZllvmAirStringDetail(writer, "elem_type", @tagName(elem_ty.zigTypeTag(pt.zcu)));
+                        for (shuffle.mask, 0..) |raw_mask, mask_index| {
+                            var key_buffer: [48]u8 = undefined;
+                            switch (raw_mask.unwrap()) {
+                                .elem => |elem_index| {
+                                    const key = std.fmt.bufPrint(&key_buffer, "mask{}_elem", .{mask_index}) catch return error.OutOfMemory;
+                                    try writeZllvmAirU32Detail(writer, key, elem_index);
+                                },
+                                .value => |ip_index| {
+                                    const kind_key = std.fmt.bufPrint(&key_buffer, "mask{}_kind", .{mask_index}) catch return error.OutOfMemory;
+                                    try writeZllvmAirStringDetail(writer, kind_key, "value");
+                                    const value_key = std.fmt.bufPrint(&key_buffer, "mask{}_value", .{mask_index}) catch return error.OutOfMemory;
+                                    try writeZllvmAirU32Detail(writer, value_key, @intCast(@intFromEnum(ip_index)));
+                                },
+                            }
+                        }
+                    } else {
+                        writer.print("opaque|0", .{}) catch return error.OutOfMemory;
+                    }
+                },
+                .switch_br => {
+                    const switch_br = air.unwrapSwitch(inst);
+                    var details_count: usize = 3;
+                    var count_it = switch_br.iterateCases();
+                    while (count_it.next()) |case| {
+                        details_count += 3 + case.items.len;
+                        for (case.items) |item| {
+                            if (zllvmSwitchCaseTagIndex(pt, air, switch_br.operand, item) == null) details_count -= 1;
+                        }
+                    }
+                    writer.print("switch_br|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", switch_br.operand);
+                    writer.print("|{}", .{details_count}) catch return error.OutOfMemory;
+                    try writeZllvmAirU32Detail(writer, "cases_len", switch_br.cases_len);
+                    try writeZllvmAirU32Detail(writer, "else_body_len", switch_br.else_body_len);
+                    try writeZllvmAirStringDetail(writer, "switch_contract", "zllvm-switch-facts-v1");
+                    var it = switch_br.iterateCases();
+                    while (it.next()) |case| {
+                        var key_buffer: [48]u8 = undefined;
+                        const item_count_key = std.fmt.bufPrint(&key_buffer, "case{}_items_len", .{case.idx}) catch return error.OutOfMemory;
+                        try writeZllvmAirU32Detail(writer, item_count_key, @intCast(case.items.len));
+                        const range_count_key = std.fmt.bufPrint(&key_buffer, "case{}_ranges_len", .{case.idx}) catch return error.OutOfMemory;
+                        try writeZllvmAirU32Detail(writer, range_count_key, @intCast(case.ranges.len));
+                        const body_count_key = std.fmt.bufPrint(&key_buffer, "case{}_body_len", .{case.idx}) catch return error.OutOfMemory;
+                        try writeZllvmAirU32Detail(writer, body_count_key, @intCast(case.body.len));
+                        for (case.items, 0..) |item, item_index| {
+                            const tag_index = zllvmSwitchCaseTagIndex(pt, air, switch_br.operand, item) orelse continue;
+                            const key = std.fmt.bufPrint(&key_buffer, "case{}_item{}_tag_index", .{ case.idx, item_index }) catch return error.OutOfMemory;
+                            try writeZllvmAirU32Detail(writer, key, tag_index);
+                        }
+                    }
+                },
+                .cmp_lte_errors_len => {
+                    const operand = datas[raw_index].un_op;
+                    writer.print("un_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", operand);
+                    writer.print("|3", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", operand);
+                    try writeZllvmAirStringDetail(writer, "cmp_lte_errors_len_contract", "zllvm-cmp-lte-errors-len-v1");
+                    const error_names = pt.zcu.intern_pool.global_error_set.getNamesFromMainThread();
+                    try writeZllvmAirU32Detail(writer, "global_error_count", @intCast(error_names.len));
+                },
+                .is_null,
+                .is_non_null,
+                .is_null_ptr,
+                .is_non_null_ptr,
+                .is_err,
+                .is_non_err,
+                .is_err_ptr,
+                .is_non_err_ptr,
+                .error_name,
+                => {
+                    const operand = datas[raw_index].un_op;
+                    writer.print("un_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", operand);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", operand);
+                },
+                .struct_field_ptr_index_0,
+                .struct_field_ptr_index_1,
+                .struct_field_ptr_index_2,
+                .struct_field_ptr_index_3,
+                => {
+                    const ty_op = datas[raw_index].ty_op;
+                    const field_index: u32 = switch (tag) {
+                        .struct_field_ptr_index_0 => 0,
+                        .struct_field_ptr_index_1 => 1,
+                        .struct_field_ptr_index_2 => 2,
+                        .struct_field_ptr_index_3 => 3,
+                        else => unreachable,
+                    };
+                    writer.print("field_ptr|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                    try writeZllvmAirU32Detail(writer, "field_index", field_index);
+                },
+                .struct_field_ptr,
+                .struct_field_val,
+                => {
+                    const ty_pl = datas[raw_index].ty_pl;
+                    const field = air.extraData(Air.StructField, ty_pl.payload).data;
+                    writer.print("field_ptr|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", field.struct_operand);
+                    writer.print("|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", field.struct_operand);
+                    try writeZllvmAirU32Detail(writer, "field_index", field.field_index);
+                },
+                .array_elem_val,
+                .ptr_elem_val,
+                .slice_elem_val,
+                => {
+                    const bin_op = datas[raw_index].bin_op;
+                    writer.print("elem|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.lhs);
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.rhs);
+                    writer.print("|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", bin_op.lhs);
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand1_text", bin_op.rhs);
+                },
+                .add_with_overflow,
+                .sub_with_overflow,
+                .mul_with_overflow,
+                .shl_with_overflow,
+                .ptr_add,
+                .ptr_sub,
+                .slice,
+                .slice_elem_ptr,
+                .ptr_elem_ptr,
+                => {
+                    const ty_pl = datas[raw_index].ty_pl;
+                    const bin_op = air.extraData(Air.Bin, ty_pl.payload).data;
+                    writer.print("bin_ty_pl|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.lhs);
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", bin_op.rhs);
+                    writer.print("|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", bin_op.lhs);
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand1_text", bin_op.rhs);
+                },
+                .aggregate_init => {
+                    const ty_pl = datas[raw_index].ty_pl;
+                    const result_ty = air.typeOfIndex(inst, ip);
+                    const len: usize = @intCast(zllvmAggregateInitElementCount(pt, result_ty));
+                    const elements: []const Air.Inst.Ref = @ptrCast(air.extra.items[ty_pl.payload..][0..len]);
+                    writer.print("aggregate_init|{}", .{elements.len}) catch return error.OutOfMemory;
+                    for (elements) |element| try writeZllvmAirTypedOperand(writer, pt, air, "ref", element);
+                    writer.print("|{}", .{elements.len}) catch return error.OutOfMemory;
+                    for (elements, 0..) |element, elem_index| {
+                        var key_buffer: [32]u8 = undefined;
+                        const key = std.fmt.bufPrint(&key_buffer, "operand{}_text", .{elem_index}) catch return error.OutOfMemory;
+                        try writeZllvmAirTypedOperandTextDetail(writer, pt, key, element);
+                    }
+                },
+                .atomic_load => {
+                    const atomic_load = datas[raw_index].atomic_load;
+                    writer.print("atomic_load|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", atomic_load.ptr);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", atomic_load.ptr);
+                },
+                .atomic_rmw,
+                .select,
+                .@"try",
+                .try_cold,
+                => {
+                    const pl_op = datas[raw_index].pl_op;
+                    writer.print("pl_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", pl_op.operand);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", pl_op.operand);
+                },
+                .try_ptr,
+                .try_ptr_cold,
+                => {
+                    const try_ptr = air.unwrapTryPtr(inst);
+                    writer.print("try_ptr|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", try_ptr.error_union_ptr);
+                    writer.print("|2", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", try_ptr.error_union_ptr);
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "payload_ptr_type", try_ptr.error_union_payload_ptr_ty);
+                },
+                .cmpxchg_weak,
+                .cmpxchg_strong,
+                => writer.print("ty_pl|0", .{}) catch return error.OutOfMemory,
+                .not => {
+                    const ty_op = datas[raw_index].ty_op;
+                    writer.print("ty_op|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperand(writer, pt, air, "ref", ty_op.operand);
+                    writer.print("|1", .{}) catch return error.OutOfMemory;
+                    try writeZllvmAirTypedOperandTextDetail(writer, pt, "operand0_text", ty_op.operand);
+                },
+                .runtime_nav_ptr => {
+                    const ty_nav = datas[raw_index].ty_nav;
+                    const fqn = ip.getNav(ty_nav.nav).fqn.toSlice(ip);
+                    writer.print("ty_nav|0|1|nav_fqn|{}|{s}", .{ fqn.len, fqn }) catch return error.OutOfMemory;
+                },
+                .ret_ptr => writer.print("ret_ptr|0", .{}) catch return error.OutOfMemory,
+                .ret_load => writer.print("ret_load|0", .{}) catch return error.OutOfMemory,
+                else => writer.print("opaque|0", .{}) catch return error.OutOfMemory,
+            }
+            writer.writeByte('\n') catch return error.OutOfMemory;
+        }
+        writer.print("structured_air_v2_end\n", .{}) catch return error.OutOfMemory;
+    }
+
+    fn zllvmAggregateInitElementCount(pt: Zcu.PerThread, result_ty: Type) u64 {
+        const zcu = pt.zcu;
+        return switch (result_ty.zigTypeTag(zcu)) {
+            .array => result_ty.arrayLen(zcu),
+            .vector => result_ty.vectorLen(zcu),
+            .@"struct" => result_ty.structFieldCount(zcu),
+            else => 0,
+        };
+    }
+
+    fn captureZllvmAggregateLayoutFacts(
+        o: *Object,
+        pt: Zcu.PerThread,
+        function_type: Type,
+        air: *const Air,
+    ) error{OutOfMemory}!void {
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const fn_info = ip.indexToKey(function_type.toIntern()).func_type;
+
+        try o.captureZllvmAggregateLayoutFactForType(pt, Type.fromInterned(fn_info.return_type));
+        for (fn_info.param_types.get(ip)) |param_ty| {
+            try o.captureZllvmAggregateLayoutFactForType(pt, Type.fromInterned(param_ty));
+        }
+
+        const tags = air.instructions.items(.tag);
+        for (tags, 0..) |tag, raw_index| {
+            if (tag != .aggregate_init) continue;
+            const inst: Air.Inst.Index = @enumFromInt(raw_index);
+            try o.captureZllvmAggregateLayoutFactForType(pt, air.typeOfIndex(inst, ip));
+        }
+    }
+
+    fn captureZllvmErrorUnionCallFacts(
+        o: *Object,
+        pt: Zcu.PerThread,
+        function_name: []const u8,
+        function_type: Type,
+        air: *const Air,
+    ) error{OutOfMemory}!void {
+        if (try zllvmErrorUnionCalleeBehavior(o, pt, function_type, air)) |behavior| {
+            defer o.gpa.free(behavior.result_type);
+            defer o.gpa.free(behavior.error_name);
+            try o.ensureZllvmErrorUnionCallFactHeader();
+            o.zllvm_error_union_call_facts.writer.print(
+                "callee callee=\"{s}\" result=\"{s}\" success_arg_index={} success_arg_eq_i32={} success_payload_i32={} error=\"{s}\"\n",
+                .{
+                    function_name,
+                    behavior.result_type,
+                    behavior.success_arg_index,
+                    behavior.success_arg_eq_i32,
+                    behavior.success_payload_i32,
+                    behavior.error_name,
+                },
+            ) catch return error.OutOfMemory;
+        }
+
+        const tags = air.instructions.items(.tag);
+        for (tags, 0..) |tag, raw_index| switch (tag) {
+            .call,
+            .call_always_tail,
+            .call_never_tail,
+            .call_never_inline,
+            => {
+                const air_call = air.unwrapCall(@enumFromInt(raw_index));
+                if (air_call.args.len != 1) continue;
+                var result_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+                defer result_buffer.deinit();
+                const ip = &pt.zcu.intern_pool;
+                result_buffer.writer.print("{f}", .{air.typeOfIndex(@enumFromInt(raw_index), ip).fmt(pt)}) catch return error.OutOfMemory;
+                const result_type = result_buffer.written();
+                if (!zllvmErrorUnionI32ResultText(result_type)) continue;
+
+                var callee_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+                defer callee_buffer.deinit();
+                try writeZllvmAirRefText(&callee_buffer.writer, pt, air_call.callee);
+                const callee_name = zllvmCalleeFunctionName(callee_buffer.written()) orelse continue;
+
+                try o.ensureZllvmErrorUnionCallFactHeader();
+                o.zllvm_error_union_call_facts.writer.print(
+                    "call caller=\"{s}\" call_inst={} callee=\"{s}\" result=\"{s}\"\n",
+                    .{ function_name, raw_index, callee_name, result_type },
+                ) catch return error.OutOfMemory;
+            },
+            else => {},
+        };
+    }
+
+    const ZllvmErrorUnionCalleeBehavior = struct {
+        result_type: []const u8,
+        success_arg_index: u32,
+        success_arg_eq_i32: i32,
+        success_payload_i32: i32,
+        error_name: []const u8,
+    };
+
+    fn zllvmErrorUnionCalleeBehavior(
+        o: *Object,
+        pt: Zcu.PerThread,
+        function_type: Type,
+        air: *const Air,
+    ) error{OutOfMemory}!?ZllvmErrorUnionCalleeBehavior {
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const fn_info = ip.indexToKey(function_type.toIntern()).func_type;
+        const params = fn_info.param_types.get(ip);
+        if (params.len != 1) return null;
+        const arg_ty = Type.fromInterned(params[0]);
+        if (arg_ty.zigTypeTag(zcu) != .int or arg_ty.intInfo(zcu).bits != 32) return null;
+
+        var result_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer result_buffer.deinit();
+        result_buffer.writer.print("{f}", .{Type.fromInterned(fn_info.return_type).fmt(pt)}) catch return error.OutOfMemory;
+        const result_type = try o.gpa.dupe(u8, result_buffer.written());
+        errdefer o.gpa.free(result_type);
+        if (!zllvmErrorUnionI32ResultText(result_type)) {
+            o.gpa.free(result_type);
+            return null;
+        }
+
+        const tags = air.instructions.items(.tag);
+        const datas = air.instructions.items(.data);
+        var condition_index: ?Air.Inst.Index = null;
+        var saw_matching_cond_br = false;
+        var success_payload: ?i32 = null;
+        var error_name: ?[]const u8 = null;
+
+        for (tags, 0..) |tag, raw_index| switch (tag) {
+            .cmp_neq => {
+                const bin_op = datas[raw_index].bin_op;
+                const lhs_index = bin_op.lhs.toIndexAllowNone() orelse continue;
+                if (@intFromEnum(lhs_index) != 0) continue;
+                var rhs_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+                defer rhs_buffer.deinit();
+                try writeZllvmAirRefText(&rhs_buffer.writer, pt, bin_op.rhs);
+                if (zllvmParseI32Const(rhs_buffer.written()) != 0) continue;
+                condition_index = @enumFromInt(raw_index);
+            },
+            .cond_br => {
+                const condition = condition_index orelse continue;
+                const cond_br = air.unwrapCondBr(@enumFromInt(raw_index));
+                const cond_index = cond_br.condition.toIndexAllowNone() orelse continue;
+                if (cond_index == condition) saw_matching_cond_br = true;
+            },
+            .ret, .ret_safe => {
+                var value_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+                defer value_buffer.deinit();
+                try writeZllvmAirRefText(&value_buffer.writer, pt, datas[raw_index].un_op);
+                const value_text = value_buffer.written();
+                if (zllvmParseErrorUnionI32Payload(value_text)) |payload| {
+                    success_payload = payload;
+                } else if (zllvmParseErrorUnionName(value_text)) |name| {
+                    if (error_name) |old| o.gpa.free(old);
+                    error_name = try o.gpa.dupe(u8, name);
+                }
+            },
+            else => {},
+        };
+        if (!saw_matching_cond_br) {
+            if (error_name) |name| o.gpa.free(name);
+            o.gpa.free(result_type);
+            return null;
+        }
+        const payload = success_payload orelse {
+            if (error_name) |name| o.gpa.free(name);
+            o.gpa.free(result_type);
+            return null;
+        };
+        const name = error_name orelse {
+            o.gpa.free(result_type);
+            return null;
+        };
+        return .{
+            .result_type = result_type,
+            .success_arg_index = 0,
+            .success_arg_eq_i32 = 0,
+            .success_payload_i32 = payload,
+            .error_name = name,
+        };
+    }
+
+    fn ensureZllvmErrorUnionCallFactHeader(o: *Object) error{OutOfMemory}!void {
+        if (o.zllvm_error_union_call_facts.written().len != 0) return;
+        o.zllvm_error_union_call_facts.writer.writeAll("zllvm-error-union-call-facts-v1\n") catch return error.OutOfMemory;
+    }
+
+    fn zllvmErrorUnionI32ResultText(text: []const u8) bool {
+        return std.mem.startsWith(u8, text, "error{") and std.mem.endsWith(u8, text, "!i32");
+    }
+
+    fn zllvmCalleeFunctionName(text: []const u8) ?[]const u8 {
+        const marker = "function '";
+        const marker_index = std.mem.indexOf(u8, text, marker) orelse return null;
+        const name_start = marker_index + marker.len;
+        const rest = text[name_start..];
+        const name_end = std.mem.indexOfScalar(u8, rest, '\'') orelse return null;
+        if (name_end == 0) return null;
+        return rest[0..name_end];
+    }
+
+    fn zllvmParseI32Const(text: []const u8) ?i32 {
+        if (!std.mem.startsWith(u8, text, "<i32, ") or !std.mem.endsWith(u8, text, ">")) return null;
+        return std.fmt.parseInt(i32, std.mem.trim(u8, text["<i32, ".len .. text.len - 1], " "), 10) catch null;
+    }
+
+    fn zllvmParseErrorUnionI32Payload(text: []const u8) ?i32 {
+        if (!std.mem.startsWith(u8, text, "<error{") or !std.mem.endsWith(u8, text, ">")) return null;
+        const comma = std.mem.lastIndexOfScalar(u8, text, ',') orelse return null;
+        const value = std.mem.trim(u8, text[comma + 1 .. text.len - 1], " ");
+        if (std.mem.startsWith(u8, value, "error.")) return null;
+        return std.fmt.parseInt(i32, value, 10) catch null;
+    }
+
+    fn zllvmParseErrorUnionName(text: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, text, "<error{") or !std.mem.endsWith(u8, text, ">")) return null;
+        const marker = "error.";
+        const marker_index = std.mem.indexOf(u8, text, marker) orelse return null;
+        const name_start = marker_index + marker.len;
+        const name_end = std.mem.indexOfScalar(u8, text[name_start..], '>') orelse return null;
+        const name = text[name_start .. name_start + name_end];
+        return std.mem.trim(u8, name, " ");
+    }
+
+    fn captureZllvmAggregateLayoutFactForType(
+        o: *Object,
+        pt: Zcu.PerThread,
+        ty: Type,
+    ) error{OutOfMemory}!void {
+        const interned = ty.toIntern();
+        if (o.zllvm_aggregate_layout_fact_types.contains(interned)) return;
+        try o.zllvm_aggregate_layout_fact_types.put(o.gpa, interned, {});
+
+        switch (ty.zigTypeTag(pt.zcu)) {
+            .pointer, .array => try o.captureZllvmAggregateLayoutFactForType(pt, ty.childType(pt.zcu)),
+            .optional => try o.captureZllvmAggregateLayoutFactForType(pt, ty.optionalChild(pt.zcu)),
+            else => {},
+        }
+        if (ty.zigTypeTag(pt.zcu) != .@"struct") return;
+        const layout = zllvmAggregateStructLayout(pt, ty) orelse return;
+        if (layout == .@"packed") return;
+
+        const field_count = ty.structFieldCount(pt.zcu);
+        for (0..field_count) |field_index| {
+            try o.captureZllvmAggregateLayoutFactForType(pt, ty.fieldType(field_index, pt.zcu));
+        }
+
+        var nominal_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer nominal_buffer.deinit();
+        nominal_buffer.writer.print("{f}", .{ty.fmt(pt)}) catch return error.OutOfMemory;
+        const nominal = nominal_buffer.written();
+
+        var aggregate_buffer: std.Io.Writer.Allocating = .init(o.gpa);
+        defer aggregate_buffer.deinit();
+        if (!try writeZllvmAggregateLayoutType(&aggregate_buffer.writer, pt, ty)) return;
+        const aggregate_text = aggregate_buffer.written();
+
+        if (o.zllvm_aggregate_layout_facts.written().len == 0) {
+            o.zllvm_aggregate_layout_facts.writer.writeAll("zllvm-aggregate-layout-facts-v1\n") catch return error.OutOfMemory;
+        }
+        o.zllvm_aggregate_layout_facts.writer.print(
+            "fact nominal=\"{s}\" aggregate=\"{s}\" construction=1 store=1 load=1\n",
+            .{ nominal, aggregate_text },
+        ) catch return error.OutOfMemory;
+    }
+
+    fn writeZllvmAggregateLayoutType(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        ty: Type,
+    ) error{OutOfMemory}!bool {
+        const zcu = pt.zcu;
+        return switch (ty.zigTypeTag(zcu)) {
+            .bool => {
+                writer.writeAll("i1") catch return error.OutOfMemory;
+                return true;
+            },
+            .int, .error_set => {
+                writer.print("i{}", .{ty.intInfo(zcu).bits}) catch return error.OutOfMemory;
+                return true;
+            },
+            .@"enum" => {
+                const enum_type = zcu.intern_pool.loadEnumType(ty.toIntern());
+                if (enum_type.int_tag_type == .none) return false;
+                writer.print("i{}", .{Type.fromInterned(enum_type.int_tag_type).intInfo(zcu).bits}) catch return error.OutOfMemory;
+                return true;
+            },
+            .float => {
+                switch (ty.floatBits(zcu.getTarget())) {
+                    32 => writer.writeAll("float") catch return error.OutOfMemory,
+                    64 => writer.writeAll("double") catch return error.OutOfMemory,
+                    else => return false,
+                }
+                return true;
+            },
+            .pointer => {
+                writer.writeAll("ptr") catch return error.OutOfMemory;
+                return true;
+            },
+            .array => {
+                const child_ty = ty.childType(zcu);
+                writer.print("[{} x ", .{ty.arrayLen(zcu)}) catch return error.OutOfMemory;
+                if (!try writeZllvmAggregateLayoutType(writer, pt, child_ty)) return false;
+                writer.writeAll("]") catch return error.OutOfMemory;
+                return true;
+            },
+            .optional => {
+                const child_ty = ty.optionalChild(zcu);
+                if (ty.optionalReprIsPayload(zcu)) {
+                    return try writeZllvmAggregateLayoutType(writer, pt, child_ty);
+                }
+                writer.writeAll("{ ") catch return error.OutOfMemory;
+                if (!try writeZllvmAggregateLayoutType(writer, pt, child_ty)) return false;
+                writer.writeAll(", i1 }") catch return error.OutOfMemory;
+                return true;
+            },
+            .@"struct" => {
+                const layout = zllvmAggregateStructLayout(pt, ty) orelse return false;
+                if (layout == .@"packed") return false;
+                const field_count = ty.structFieldCount(zcu);
+                writer.writeAll("{ ") catch return error.OutOfMemory;
+                for (0..field_count) |field_index| {
+                    if (field_index != 0) writer.writeAll(", ") catch return error.OutOfMemory;
+                    if (!try writeZllvmAggregateLayoutType(writer, pt, ty.fieldType(field_index, zcu))) return false;
+                }
+                writer.writeAll(" }") catch return error.OutOfMemory;
+                return true;
+            },
+            else => false,
+        };
+    }
+
+    fn zllvmAggregateStructLayout(pt: Zcu.PerThread, ty: Type) ?std.lang.Type.ContainerLayout {
+        const ip = &pt.zcu.intern_pool;
+        return switch (ip.indexToKey(ty.toIntern())) {
+            .tuple_type => .auto,
+            .struct_type => {
+                const struct_type = ip.loadStructType(ty.toIntern());
+                if (!struct_type.want_layout) return null;
+                return struct_type.layout;
+            },
+            else => null,
+        };
+    }
+
+    fn writeZllvmAirTypedOperand(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        air: *const Air,
+        kind: []const u8,
+        operand: Air.Inst.Ref,
+    ) error{OutOfMemory}!void {
+        _ = kind;
+        const OperandInfo = struct { kind: []const u8, value: usize };
+        const operand_info: OperandInfo = if (operand == .none)
+            .{ .kind = "none", .value = 0 }
+        else if (operand.toIndexAllowNone()) |index|
+            .{ .kind = "inst", .value = @intFromEnum(index) }
+        else if (operand.toInternedAllowNone()) |ip_index|
+            .{ .kind = "const", .value = @intFromEnum(ip_index) }
+        else
+            .{ .kind = "unknown", .value = @intFromEnum(operand) };
+        var value_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+        defer value_buffer.deinit();
+        value_buffer.writer.print("{}", .{operand_info.value}) catch return error.OutOfMemory;
+        const value = value_buffer.written();
+        var type_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+        defer type_buffer.deinit();
+        if (operand == .none) {
+            type_buffer.writer.writeAll("none") catch return error.OutOfMemory;
+        } else {
+            const ip = &pt.zcu.intern_pool;
+            type_buffer.writer.print("{f}", .{air.typeOf(operand, ip).fmt(pt)}) catch return error.OutOfMemory;
+        }
+        const type_text = type_buffer.written();
+        writer.print("|{s}|{}|{s}|{}|{s}", .{
+            operand_info.kind,
+            value.len,
+            value,
+            type_text.len,
+            type_text,
+        }) catch return error.OutOfMemory;
+    }
+
+    fn writeZllvmAirTypedOperandTextDetail(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        key: []const u8,
+        operand: Air.Inst.Ref,
+    ) error{OutOfMemory}!void {
+        var text_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+        defer text_buffer.deinit();
+        try writeZllvmAirRefText(&text_buffer.writer, pt, operand);
+        const text = text_buffer.written();
+        writer.print("|{s}|{}|{s}", .{ key, text.len, text }) catch return error.OutOfMemory;
+    }
+
+    fn writeZllvmAirU32Detail(
+        writer: *std.Io.Writer,
+        key: []const u8,
+        value: u32,
+    ) error{OutOfMemory}!void {
+        var value_buffer: [32]u8 = undefined;
+        const value_text = std.fmt.bufPrint(&value_buffer, "{}", .{value}) catch return error.OutOfMemory;
+        writer.print("|{s}|{}|{s}", .{ key, value_text.len, value_text }) catch return error.OutOfMemory;
+    }
+
+    fn writeZllvmAirStringDetail(
+        writer: *std.Io.Writer,
+        key: []const u8,
+        value: []const u8,
+    ) error{OutOfMemory}!void {
+        writer.print("|{s}|{}|{s}", .{ key, value.len, value }) catch return error.OutOfMemory;
+    }
+
+    fn zllvmUnionTagFieldIndex(
+        pt: Zcu.PerThread,
+        air: *const Air,
+        union_ptr: Air.Inst.Ref,
+        tag_ref: Air.Inst.Ref,
+    ) ?u32 {
+        const tag_ip_index = tag_ref.toInterned() orelse return null;
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const union_ptr_ty = air.typeOf(union_ptr, ip);
+        if (union_ptr_ty.zigTypeTag(zcu) != .pointer) return null;
+        const union_ty = union_ptr_ty.childType(zcu);
+        if (union_ty.zigTypeTag(zcu) != .@"union") return null;
+        return union_ty.unionTagFieldIndex(Value.fromInterned(tag_ip_index), zcu);
+    }
+
+    fn zllvmSwitchCaseTagIndex(
+        pt: Zcu.PerThread,
+        air: *const Air,
+        switch_operand: Air.Inst.Ref,
+        item: Air.Inst.Ref,
+    ) ?u32 {
+        const item_ip_index = item.toInterned() orelse return null;
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const tag_ty = air.typeOf(switch_operand, ip);
+        if (tag_ty.zigTypeTag(zcu) != .@"enum") return null;
+        return tag_ty.enumTagFieldIndex(Value.fromInterned(item_ip_index), zcu);
+    }
+
+    fn writeZllvmAirCallSignatureDetail(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        air: *const Air,
+        callee: Air.Inst.Ref,
+    ) error{OutOfMemory}!void {
+        const zcu = pt.zcu;
+        const ip = &zcu.intern_pool;
+        const callee_ty = air.typeOf(callee, ip);
+        const zig_fn_ty = switch (callee_ty.zigTypeTag(zcu)) {
+            .@"fn" => callee_ty,
+            .pointer => callee_ty.childType(zcu),
+            else => callee_ty,
+        };
+        var signature_buffer: std.Io.Writer.Allocating = .init(pt.zcu.gpa);
+        defer signature_buffer.deinit();
+        signature_buffer.writer.print("{f}", .{zig_fn_ty.fmt(pt)}) catch return error.OutOfMemory;
+        const signature = signature_buffer.written();
+        writer.print("|call_signature|{}|{s}", .{ signature.len, signature }) catch return error.OutOfMemory;
+    }
+
+    fn writeZllvmAirRefText(
+        writer: *std.Io.Writer,
+        pt: Zcu.PerThread,
+        operand: Air.Inst.Ref,
+    ) error{OutOfMemory}!void {
+        if (operand == .none) {
+            writer.writeAll("@none") catch return error.OutOfMemory;
+        } else if (@intFromEnum(operand) < InternPool.static_len) {
+            writer.print("@{}", .{operand}) catch return error.OutOfMemory;
+        } else if (operand.toInterned()) |ip_index| {
+            const ip = &pt.zcu.intern_pool;
+            const ty = Type.fromInterned(ip.indexToKey(ip_index).typeOf());
+            writer.print("<{f}, {f}>", .{
+                ty.fmt(pt),
+                Value.fromInterned(ip_index).fmtValue(pt),
+            }) catch return error.OutOfMemory;
+        } else if (operand.toIndexAllowNone()) |index| {
+            writer.print("%{}", .{@intFromEnum(index)}) catch return error.OutOfMemory;
+        } else {
+            writer.print("@{}", .{operand}) catch return error.OutOfMemory;
+        }
+    }
+
+    fn writeZllvmAirControlOperand(
+        writer: *std.Io.Writer,
+        kind: []const u8,
+        value_int: usize,
+        type_text: []const u8,
+    ) error{OutOfMemory}!void {
+        writer.print("|{s}|{}|{}|{}|{s}", .{
+            kind,
+            std.fmt.count("{}", .{value_int}),
+            value_int,
+            type_text.len,
+            type_text,
+        }) catch return error.OutOfMemory;
+    }
+
+    fn zllvmTryUnwrapShuffleOne(pt: Zcu.PerThread, air: *const Air, inst_index: Air.Inst.Index) ?Air.UnwrappedShuffleOne {
+        const raw_index = @intFromEnum(inst_index);
+        const inst = air.instructions.get(raw_index);
+        if (inst.tag != .shuffle_one) return null;
+
+        const ty_pl = ty_pl: {
+            @setRuntimeSafety(false);
+            break :ty_pl inst.data.ty_pl;
+        };
+        const interned_ty = ty_pl.ty.toInterned() orelse return null;
+        const result_ty = Type.fromInterned(interned_ty);
+        if (result_ty.zigTypeTag(pt.zcu) != .vector) return null;
+
+        const mask_len: u32 = @intCast(result_ty.vectorLen(pt.zcu));
+        const extra_idx = ty_pl.payload;
+        if (extra_idx > air.extra.items.len) return null;
+        if (@as(usize, extra_idx) + mask_len >= air.extra.items.len) return null;
+
+        return .{
+            .result_ty = result_ty,
+            .operand = @enumFromInt(air.extra.items[extra_idx + mask_len]),
+            .mask = @ptrCast(air.extra.items[extra_idx..][0..mask_len]),
+        };
+    }
+
+    fn zllvmAirBinOpTag(tag: Air.Inst.Tag) bool {
+        return switch (tag) {
+            .add,
+            .add_safe,
+            .add_optimized,
+            .add_wrap,
+            .add_sat,
+            .sub,
+            .sub_safe,
+            .sub_optimized,
+            .sub_wrap,
+            .sub_sat,
+            .mul,
+            .mul_safe,
+            .mul_optimized,
+            .mul_wrap,
+            .mul_sat,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_floor,
+            .div_exact,
+            .rem,
+            .mod,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shr,
+            .shr_exact,
+            .max,
+            .min,
+            .cmp_lt,
+            .cmp_lte,
+            .cmp_eq,
+            .cmp_gte,
+            .cmp_gt,
+            .cmp_neq,
+            => true,
+            else => false,
+        };
+    }
+
+    fn zllvmStaticAirResultType(tag: Air.Inst.Tag) ?[]const u8 {
+        return switch (tag) {
+            .block => "block-result",
+            .loop, .repeat, .br, .cond_br, .switch_br, .loop_switch_br, .ret, .ret_safe, .unreach => "noreturn",
+            .call, .call_always_tail, .call_never_tail, .call_never_inline, .legalize_compiler_rt_call => "call-result",
+            .dbg_stmt,
+            .dbg_empty_stmt,
+            .dbg_var_ptr,
+            .dbg_var_val,
+            .dbg_arg_inline,
+            .store,
+            .store_safe,
+            => "void",
+            else => null,
+        };
+    }
+
+    fn zllvmTypedResultAirTag(tag: Air.Inst.Tag) bool {
+        if (tag == .arg or tag == .alloc or zllvmAirBinOpTag(tag)) return true;
+        return switch (tag) {
+            .intcast,
+            .intcast_safe,
+            .trunc,
+            .bitcast,
+            .fpext,
+            .fptrunc,
+            .float_from_int,
+            .int_from_float,
+            .int_from_float_safe,
+            .addrspace_cast,
+            .optional_payload,
+            .optional_payload_ptr,
+            .wrap_optional,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_err,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err_ptr,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .get_union_tag,
+            .union_init,
+            .cmp_lte_errors_len,
+            .error_set_has_value,
+            .reduce,
+            .reduce_optimized,
+            .splat,
+            .add_with_overflow,
+            .sub_with_overflow,
+            .mul_with_overflow,
+            .shl_with_overflow,
+            .struct_field_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .struct_field_val,
+            .slice,
+            .slice_len,
+            .slice_ptr,
+            .ptr_slice_len_ptr,
+            .ptr_slice_ptr_ptr,
+            .array_elem_val,
+            .ptr_elem_val,
+            .slice_elem_val,
+            .byte_swap,
+            .clz,
+            .ctz,
+            .popcount,
+            .bit_reverse,
+            .abs,
+            .neg,
+            .ptr_add,
+            .ptr_sub,
+            .slice_elem_ptr,
+            .ptr_elem_ptr,
+            .array_to_slice,
+            .aggregate_init,
+            .error_name,
+            .runtime_nav_ptr,
+            .ret_ptr,
+            .ret_load,
+            => true,
+            else => false,
+        };
+    }
+
+    fn writeZllvmReachableAirBodies(
+        writer: *std.Io.Writer,
+        air: *const Air,
+        body: []const Air.Inst.Index,
+    ) error{OutOfMemory}!void {
+        const tags = air.instructions.items(.tag);
+        const datas = air.instructions.items(.data);
+        for (body) |inst| {
+            const raw_index = @intFromEnum(inst);
+            switch (tags[raw_index]) {
+                .block, .loop => {
+                    const block = air.unwrapBlock(inst);
+                    try writeZllvmAirBody(
+                        writer,
+                        if (tags[raw_index] == .loop) "loop" else "block",
+                        raw_index,
+                        block.body,
+                    );
+                    try writeZllvmReachableAirBodies(writer, air, block.body);
+                },
+                .cond_br => {
+                    const cond_br = air.unwrapCondBr(inst);
+                    writer.print(
+                        "cond_br|{}|{}\n",
+                        .{ raw_index, @intFromEnum(cond_br.condition) },
+                    ) catch return error.OutOfMemory;
+                    try writeZllvmAirBody(writer, "then", raw_index, cond_br.then_body);
+                    try writeZllvmReachableAirBodies(writer, air, cond_br.then_body);
+                    try writeZllvmAirBody(writer, "else", raw_index, cond_br.else_body);
+                    try writeZllvmReachableAirBodies(writer, air, cond_br.else_body);
+                },
+                .br => {
+                    const br = datas[raw_index].br;
+                    writer.print(
+                        "br|{}|{}|{}\n",
+                        .{ raw_index, @intFromEnum(br.block_inst), @intFromEnum(br.operand) },
+                    ) catch return error.OutOfMemory;
+                },
+                .repeat => {
+                    const repeat = datas[raw_index].repeat;
+                    writer.print(
+                        "repeat|{}|{}\n",
+                        .{ raw_index, @intFromEnum(repeat.loop_inst) },
+                    ) catch return error.OutOfMemory;
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn writeZllvmAirBody(
+        writer: *std.Io.Writer,
+        kind: []const u8,
+        owner: ?usize,
+        body: []const Air.Inst.Index,
+    ) error{OutOfMemory}!void {
+        writer.print("body|{s}|", .{kind}) catch return error.OutOfMemory;
+        if (owner) |value| {
+            writer.print("{}", .{value}) catch return error.OutOfMemory;
+        } else {
+            writer.writeAll("-") catch return error.OutOfMemory;
+        }
+        writer.print("|{}", .{body.len}) catch return error.OutOfMemory;
+        for (body) |inst| {
+            writer.print("|{}", .{@intFromEnum(inst)}) catch return error.OutOfMemory;
+        }
+        writer.writeByte('\n') catch return error.OutOfMemory;
+    }
+
+    const ZllvmSourceFactSummary = struct {
+        function_count: usize,
+        block_count: usize,
+        instruction_count: usize,
+        global_count: usize,
+        tls_global_count: usize,
+        main_function_name: []const u8,
+        main_return_type: Builder.Type,
+        main_param_count: usize,
+        return_count: usize,
+        branch_count: usize,
+        call_count: usize,
+        load_count: usize,
+        store_count: usize,
+        tls_count: usize,
+        atomic_count: usize,
+        inline_asm_count: usize,
+        fp_op_count: usize,
+        int_op_count: usize,
+        base64_count: usize,
+        fadd_count: usize,
+        fsub_count: usize,
+        fmul_count: usize,
+        fdiv_count: usize,
+        frem_count: usize,
+        fcmp_count: usize,
+        select_count: usize,
+    };
+
+    fn collectZllvmCompilerFacts(o: *Object) ZllvmSourceFactSummary {
+        var facts: ZllvmSourceFactSummary = .{
+            .function_count = o.builder.functions.items.len,
+            .block_count = 0,
+            .instruction_count = 0,
+            .global_count = o.builder.variables.items.len,
+            .tls_global_count = 0,
+            .main_function_name = "-",
+            .main_return_type = .void,
+            .main_param_count = 0,
+            .return_count = 0,
+            .branch_count = 0,
+            .call_count = 0,
+            .load_count = 0,
+            .store_count = 0,
+            .tls_count = 0,
+            .atomic_count = 0,
+            .inline_asm_count = 0,
+            .fp_op_count = 0,
+            .int_op_count = 0,
+            .base64_count = 0,
+            .fadd_count = 0,
+            .fsub_count = 0,
+            .fmul_count = 0,
+            .fdiv_count = 0,
+            .frem_count = 0,
+            .fcmp_count = 0,
+            .select_count = 0,
+        };
+
+        for (o.builder.variables.items) |variable| {
+            if (variable.thread_local != .default) facts.tls_global_count += 1;
+        }
+        facts.tls_count = facts.tls_global_count;
+
+        for (o.builder.functions.items, 0..) |function, function_i| {
+            const function_index: Builder.Function.Index = @enumFromInt(function_i);
+            const function_name = function_index.name(&o.builder).slice(&o.builder) orelse "-";
+            const function_ty = function_index.typeOf(&o.builder);
+            if (std.mem.eql(u8, function_name, "main") or std.mem.endsWith(u8, function_name, ".main")) {
+                facts.main_function_name = function_name;
+                facts.main_return_type = function_ty.functionReturn(&o.builder);
+                facts.main_param_count = function_ty.functionParameters(&o.builder).len;
+            }
+            facts.block_count += function.blocks.len;
+            facts.instruction_count += function.instructions.len;
+            for (function.instructions.items(.tag)) |tag| {
+                switch (tag) {
+                    .ret, .@"ret void" => facts.return_count += 1,
+                    .br, .br_cond, .@"switch", .indirectbr => facts.branch_count += 1,
+                    .call,
+                    .@"call fast",
+                    .@"musttail call",
+                    .@"musttail call fast",
+                    .@"notail call",
+                    .@"notail call fast",
+                    .@"tail call",
+                    .@"tail call fast",
+                    => facts.call_count += 1,
+                    .load => facts.load_count += 1,
+                    .@"load atomic" => {
+                        facts.load_count += 1;
+                        facts.atomic_count += 1;
+                    },
+                    .store => facts.store_count += 1,
+                    .@"store atomic" => {
+                        facts.store_count += 1;
+                        facts.atomic_count += 1;
+                    },
+                    .atomicrmw, .cmpxchg, .@"cmpxchg weak" => facts.atomic_count += 1,
+                    .fadd, .@"fadd fast" => {
+                        facts.fp_op_count += 1;
+                        facts.fadd_count += 1;
+                    },
+                    .fsub, .@"fsub fast" => {
+                        facts.fp_op_count += 1;
+                        facts.fsub_count += 1;
+                    },
+                    .fmul, .@"fmul fast" => {
+                        facts.fp_op_count += 1;
+                        facts.fmul_count += 1;
+                    },
+                    .fdiv, .@"fdiv fast" => {
+                        facts.fp_op_count += 1;
+                        facts.fdiv_count += 1;
+                    },
+                    .frem, .@"frem fast" => {
+                        facts.fp_op_count += 1;
+                        facts.frem_count += 1;
+                    },
+                    .fneg,
+                    .@"fneg fast",
+                    .fpext,
+                    .fptosi,
+                    .fptoui,
+                    .fptrunc,
+                    .sitofp,
+                    .uitofp,
+                    .@"fcmp false",
+                    .@"fcmp fast false",
+                    .@"fcmp fast oeq",
+                    .@"fcmp fast oge",
+                    .@"fcmp fast ogt",
+                    .@"fcmp fast ole",
+                    .@"fcmp fast olt",
+                    .@"fcmp fast one",
+                    .@"fcmp fast ord",
+                    .@"fcmp fast true",
+                    .@"fcmp fast ueq",
+                    .@"fcmp fast uge",
+                    .@"fcmp fast ugt",
+                    .@"fcmp fast ule",
+                    .@"fcmp fast ult",
+                    .@"fcmp fast une",
+                    .@"fcmp fast uno",
+                    .@"fcmp oeq",
+                    .@"fcmp oge",
+                    .@"fcmp ogt",
+                    .@"fcmp ole",
+                    .@"fcmp olt",
+                    .@"fcmp one",
+                    .@"fcmp ord",
+                    .@"fcmp true",
+                    .@"fcmp ueq",
+                    .@"fcmp uge",
+                    .@"fcmp ugt",
+                    .@"fcmp ule",
+                    .@"fcmp ult",
+                    .@"fcmp une",
+                    .@"fcmp uno",
+                    => {
+                        facts.fp_op_count += 1;
+                        switch (tag) {
+                            .@"fcmp false",
+                            .@"fcmp fast false",
+                            .@"fcmp fast oeq",
+                            .@"fcmp fast oge",
+                            .@"fcmp fast ogt",
+                            .@"fcmp fast ole",
+                            .@"fcmp fast olt",
+                            .@"fcmp fast one",
+                            .@"fcmp fast ord",
+                            .@"fcmp fast true",
+                            .@"fcmp fast ueq",
+                            .@"fcmp fast uge",
+                            .@"fcmp fast ugt",
+                            .@"fcmp fast ule",
+                            .@"fcmp fast ult",
+                            .@"fcmp fast une",
+                            .@"fcmp fast uno",
+                            .@"fcmp oeq",
+                            .@"fcmp oge",
+                            .@"fcmp ogt",
+                            .@"fcmp ole",
+                            .@"fcmp olt",
+                            .@"fcmp one",
+                            .@"fcmp ord",
+                            .@"fcmp true",
+                            .@"fcmp ueq",
+                            .@"fcmp uge",
+                            .@"fcmp ugt",
+                            .@"fcmp ule",
+                            .@"fcmp ult",
+                            .@"fcmp une",
+                            .@"fcmp uno",
+                            => facts.fcmp_count += 1,
+                            else => {},
+                        }
+                    },
+                    .add,
+                    .@"add nsw",
+                    .@"add nuw",
+                    .@"add nuw nsw",
+                    .sub,
+                    .@"sub nsw",
+                    .@"sub nuw",
+                    .@"sub nuw nsw",
+                    .mul,
+                    .@"mul nsw",
+                    .@"mul nuw",
+                    .@"mul nuw nsw",
+                    .sdiv,
+                    .@"sdiv exact",
+                    .udiv,
+                    .@"udiv exact",
+                    .srem,
+                    .urem,
+                    .shl,
+                    .@"shl nsw",
+                    .@"shl nuw",
+                    .@"shl nuw nsw",
+                    .lshr,
+                    .@"lshr exact",
+                    .ashr,
+                    .@"ashr exact",
+                    .@"and",
+                    .@"or",
+                    .xor,
+                    .trunc,
+                    .zext,
+                    .sext,
+                    .ptrtoint,
+                    .inttoptr,
+                    .bitcast,
+                    .addrspacecast,
+                    .@"icmp eq",
+                    .@"icmp ne",
+                    .@"icmp sge",
+                    .@"icmp sgt",
+                    .@"icmp sle",
+                    .@"icmp slt",
+                    .@"icmp uge",
+                    .@"icmp ugt",
+                    .@"icmp ule",
+                    .@"icmp ult",
+                    => facts.int_op_count += 1,
+                    .select, .@"select fast" => facts.select_count += 1,
+                    else => {},
+                }
+            }
+        }
+        return facts;
+    }
+
+    fn writeZllvmFunctionFacts(writer: *Io.Writer, o: *Object) !void {
+        try writer.print("fact=function_inventory_count|{}\n", .{o.builder.functions.items.len});
+        for (o.builder.functions.items, 0..) |function, function_i| {
+            const function_index: Builder.Function.Index = @enumFromInt(function_i);
+            const function_name = function_index.name(&o.builder).slice(&o.builder) orelse "-";
+            const function_ty = function_index.typeOf(&o.builder);
+            const params = function_ty.functionParameters(&o.builder);
+            try writer.print(
+                "fact=function_inventory|{s}|return|{f}|params|{}|blocks|{}|instructions|{}\n",
+                .{
+                    function_name,
+                    function_ty.functionReturn(&o.builder).fmt(&o.builder, .percent),
+                    params.len,
+                    function.blocks.len,
+                    function.instructions.len,
+                },
+            );
+            for (params, 0..) |param_ty, param_i| {
+                try writer.print("fact=function_param|{s}|{}|{f}\n", .{
+                    function_name,
+                    param_i,
+                    param_ty.fmt(&o.builder, .percent),
+                });
+            }
+        }
+        try writer.writeByte('\n');
+    }
+
+    fn writeZllvmInstructionCategoryFacts(writer: *Io.Writer, facts: ZllvmSourceFactSummary) !void {
+        try writer.print(
+            \\fact=inst_category|return|{}
+            \\fact=inst_category|branch|{}
+            \\fact=inst_category|call|{}
+            \\fact=inst_category|load|{}
+            \\fact=inst_category|store|{}
+            \\fact=inst_category|global|{}
+            \\fact=inst_category|tls|{}
+            \\fact=inst_category|atomic|{}
+            \\fact=inst_category|inline_asm|{}
+            \\fact=inst_category|fp|{}
+            \\fact=inst_category|int|{}
+            \\fact=inst_category|base64|{}
+            \\fact=inst_detail|fadd|{}
+            \\fact=inst_detail|fsub|{}
+            \\fact=inst_detail|fmul|{}
+            \\fact=inst_detail|fdiv|{}
+            \\fact=inst_detail|frem|{}
+            \\fact=inst_detail|fcmp|{}
+            \\fact=inst_detail|select|{}
+            \\
+        , .{
+            facts.return_count,
+            facts.branch_count,
+            facts.call_count,
+            facts.load_count,
+            facts.store_count,
+            facts.global_count,
+            facts.tls_count,
+            facts.atomic_count,
+            facts.inline_asm_count,
+            facts.fp_op_count,
+            facts.int_op_count,
+            facts.base64_count,
+            facts.fadd_count,
+            facts.fsub_count,
+            facts.fmul_count,
+            facts.fdiv_count,
+            facts.frem_count,
+            facts.fcmp_count,
+            facts.select_count,
+        });
+    }
+
+    fn runZllvmIrWriterEmitIr(
+        comp: *Compilation,
+        io: std.Io,
+        zllvm_exe: []const u8,
+        case_id: []const u8,
+        wrapper: []const u8,
+        mode: []const u8,
+    ) error{ LinkFailure, OutOfMemory }!void {
+        const argv = [_][]const u8{ zllvm_exe, "--emit=ir-writer" };
+        const output = try runZllvmCapture(comp, io, &argv, "ir", case_id, wrapper, mode);
+        comp.gpa.free(output);
+    }
+
+    fn runZllvmIrWriterCommand(
+        comp: *Compilation,
+        io: std.Io,
+        zllvm_exe: []const u8,
+        passes: ?[]const u8,
+        input_path: []const u8,
+        output_path: []const u8,
+        failure_category: []const u8,
+        case_id: []const u8,
+        wrapper: []const u8,
+        mode: []const u8,
+    ) error{ LinkFailure, OutOfMemory }!void {
+        const diags = &comp.link_diags;
+        const gpa = comp.gpa;
+        const argv = if (passes) |pipeline| argv: {
+            const passes_arg = try std.fmt.allocPrint(gpa, "--passes={s}", .{pipeline});
+            defer gpa.free(passes_arg);
+            const argv = [_][]const u8{ zllvm_exe, passes_arg, "--input-limit=67108864", input_path };
+            break :argv try runZllvmCapture(comp, io, &argv, failure_category, case_id, wrapper, mode);
+        } else argv: {
+            const argv = [_][]const u8{ zllvm_exe, "--emit=obj", "--target=x86_64-unknown-linux-gnu", "--input-limit=67108864", input_path };
+            break :argv try runZllvmCapture(comp, io, &argv, failure_category, case_id, wrapper, mode);
+        };
+        defer gpa.free(argv);
+
+        var file = Io.Dir.cwd().createFile(io, output_path, .{}) catch |err|
+            return diags.fail("failed to create z_llvm IR writer output '{s}': {t}", .{ output_path, err });
+        defer file.close(io);
+        file.writeStreamingAll(io, argv) catch |err|
+            return diags.fail("failed to write z_llvm IR writer output '{s}': {t}", .{ output_path, err });
+    }
+
+    fn runZllvmCapture(
+        comp: *Compilation,
+        io: std.Io,
+        argv: []const []const u8,
+        failure_category: []const u8,
+        case_id: []const u8,
+        wrapper: []const u8,
+        mode: []const u8,
+    ) error{ LinkFailure, OutOfMemory }![]u8 {
+        const gpa = comp.gpa;
+        const diags = &comp.link_diags;
+        const result = std.process.run(gpa, io, .{
+            .argv = argv,
+            .stdout_limit = .limited(128 * 1024 * 1024),
+            .stderr_limit = .limited(32 * 1024 * 1024),
+        }) catch |err|
+            return diags.fail("z_llvm IR writer {s} command failed for case={s} wrapper={s} mode={s}: {t}", .{
+                failure_category, case_id, wrapper, mode, err,
+            });
+        defer gpa.free(result.stderr);
+        errdefer gpa.free(result.stdout);
+
+        switch (result.term) {
+            .exited => |code| if (code == 0) return result.stdout,
+            else => {},
+        }
+        return diags.fail("z_llvm IR writer {s} failed for case={s} wrapper={s} mode={s}: {s}", .{
+            failure_category, case_id, wrapper, mode, result.stderr,
+        });
+    }
+
+    fn envFlag(environ: *const std.process.Environ.Map, name: []const u8) bool {
+        const value = environ.get(name) orelse return false;
+        return std.mem.eql(u8, value, "1") or
+            std.mem.eql(u8, value, "true") or
+            std.mem.eql(u8, value, "TRUE") or
+            std.mem.eql(u8, value, "yes") or
+            std.mem.eql(u8, value, "YES");
+    }
+
+    fn zllvmAcceptedPipelineForMode(mode: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, mode, "ReleaseFast")) return "zig-release-fast-accepted";
+        if (std.mem.eql(u8, mode, "ReleaseSafe")) return "zig-release-safe-accepted";
+        if (std.mem.eql(u8, mode, "ReleaseSmall")) return "zig-release-small-accepted";
+        return null;
+    }
+
+
     pub fn updateFunc(
         o: *Object,
         pt: Zcu.PerThread,
@@ -742,6 +2865,8 @@ pub const Object = struct {
         const fn_ty = Type.fromInterned(func.ty);
         const fn_info = zcu.typeToFunc(fn_ty).?;
         const target = &owner_mod.resolved_target.result;
+
+        try o.captureZllvmAirFunction(pt, nav.fqn.toSlice(ip), fn_ty, air, liveness);
 
         const gop = try o.nav_map.getOrPut(gpa, func.owner_nav);
         if (!gop.found_existing) {

@@ -42,6 +42,7 @@
 #include <llvm/PassRegistry.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Program.h>
 #include <llvm/Support/Process.h>
 #include <llvm/Support/TimeProfiler.h>
 #include <llvm/Support/Timer.h>
@@ -67,7 +68,10 @@
 
 #include <new>
 
+#include <array>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 using namespace llvm;
 
@@ -76,6 +80,253 @@ static const bool assertions_on = true;
 #else
 static const bool assertions_on = false;
 #endif
+
+static bool zigLLVMSetError(char **error_message, const std::string &message) {
+    *error_message = strdup(message.c_str());
+    return true;
+}
+
+static bool zigLLVMEnvFlagEnabled(const char *name) {
+    std::optional<std::string> value = sys::Process::GetEnv(name);
+    if (!value)
+        return false;
+    return *value == "1" || *value == "true" || *value == "TRUE" || *value == "yes" || *value == "YES";
+}
+
+enum class ZigLLVMZllvmPipeline {
+    PostOpt,
+    PreOpt,
+};
+
+struct ZigLLVMZllvmHook {
+    ZigLLVMZllvmPipeline pipeline;
+    std::string mode;
+    std::string case_id;
+    std::string wrapper;
+    std::string passes;
+};
+
+static std::string zigLLVMEnvString(const char *name) {
+    std::optional<std::string> value = sys::Process::GetEnv(name);
+    if (!value)
+        return "";
+    return *value;
+}
+
+static const char *zigLLVMZllvmPipelineName(ZigLLVMZllvmPipeline pipeline) {
+    switch (pipeline) {
+        case ZigLLVMZllvmPipeline::PostOpt:
+            return "postopt";
+        case ZigLLVMZllvmPipeline::PreOpt:
+            return "preopt";
+    }
+    return "unknown";
+}
+
+static bool zigLLVMLocalAcceptedPipelineForMode(const std::string &mode, std::string *passes) {
+    if (mode == "ReleaseFast") {
+        *passes = "zig-release-fast-accepted";
+        return true;
+    }
+    if (mode == "ReleaseSafe") {
+        *passes = "zig-release-safe-accepted";
+        return true;
+    }
+    if (mode == "ReleaseSmall") {
+        *passes = "zig-release-small-accepted";
+        return true;
+    }
+    return false;
+}
+
+static bool zigLLVMResolveZllvmHook(ZigLLVMZllvmHook *hook, char **error_message) {
+    std::string pipeline = zigLLVMEnvString("ZLLVM_PIPELINE");
+    if (pipeline.empty() || pipeline == "postopt") {
+        hook->pipeline = ZigLLVMZllvmPipeline::PostOpt;
+    } else if (pipeline == "preopt") {
+        hook->pipeline = ZigLLVMZllvmPipeline::PreOpt;
+    } else {
+        return zigLLVMSetError(error_message,
+            "ZLLVM_PIPELINE must be postopt or preopt when ZIG_USE_ZLLVM_OBJECT=1");
+    }
+
+    hook->mode = zigLLVMEnvString("ZLLVM_ZIG_MODE");
+    hook->case_id = zigLLVMEnvString("ZLLVM_CASE_ID");
+    hook->wrapper = zigLLVMEnvString("ZLLVM_WRAPPER");
+    hook->passes.clear();
+
+    if (hook->pipeline == ZigLLVMZllvmPipeline::PreOpt) {
+        if (!zigLLVMLocalAcceptedPipelineForMode(hook->mode, &hook->passes)) {
+            std::string message = "ZLLVM_PIPELINE=preopt requires ZLLVM_ZIG_MODE=ReleaseFast|ReleaseSafe|ReleaseSmall";
+            if (!hook->mode.empty()) {
+                message += " mode=";
+                message += hook->mode;
+            }
+            return zigLLVMSetError(error_message, message);
+        }
+    }
+    return false;
+}
+
+static bool zigLLVMShouldUseZllvmObject(const ZigLLVMEmitOptions *options, const Triple &target_triple,
+    char **error_message)
+{
+    if (!zigLLVMEnvFlagEnabled("ZIG_USE_ZLLVM_OBJECT"))
+        return false;
+    if (!options->bin_filename)
+        return false;
+    if (options->lto != ZigLLVMThinOrFullLTOPhase_None) {
+        zigLLVMSetError(error_message, "ZIG_USE_ZLLVM_OBJECT=1 does not support LTO object emission");
+        return false;
+    }
+    if (options->asm_filename) {
+        zigLLVMSetError(error_message, "ZIG_USE_ZLLVM_OBJECT=1 supports object emission only, not simultaneous assembly emission");
+        return false;
+    }
+    if (target_triple.getArch() != Triple::x86_64 || !target_triple.isOSLinux()) {
+        std::string message = "ZIG_USE_ZLLVM_OBJECT=1 only supports x86_64 Linux object emission; target=";
+        message += target_triple.str();
+        zigLLVMSetError(error_message, message);
+        return false;
+    }
+    return true;
+}
+
+static bool zigLLVMWriteZllvmMarker(const ZigLLVMZllvmHook &hook, const char *ir_path, const char *object_path,
+    const Triple &target_triple, StringRef zllvm_target)
+{
+    if (std::optional<std::string> marker_path = sys::Process::GetEnv("ZLLVM_MARKER_PATH")) {
+        if (!marker_path->empty()) {
+            if (FILE *marker = fopen(marker_path->c_str(), "a")) {
+                fprintf(marker,
+                    "pipeline=%s zllvm_passes=%s target=%s zig_target=%s object=%s ir=%s case_id=%s wrapper=%s mode=%s\n",
+                    zigLLVMZllvmPipelineName(hook.pipeline),
+                    hook.passes.c_str(),
+                    zllvm_target.str().c_str(),
+                    target_triple.str().c_str(),
+                    object_path,
+                    ir_path,
+                    hook.case_id.c_str(),
+                    hook.wrapper.c_str(),
+                    hook.mode.c_str());
+                fclose(marker);
+            }
+        }
+    }
+    return false;
+}
+
+static bool zigLLVMRunZllvmCommand(StringRef label, StringRef program, ArrayRef<StringRef> args,
+    const char *stdout_path, std::string *err_msg, bool *execution_failed, int *return_code)
+{
+    (void)label;
+    std::array<std::optional<StringRef>, 3> redirects = {
+        std::nullopt,
+        StringRef(stdout_path),
+        std::nullopt,
+    };
+    *return_code = sys::ExecuteAndWait(
+        program,
+        args,
+        std::nullopt,
+        ArrayRef<std::optional<StringRef>>(redirects),
+        0,
+        0,
+        err_msg,
+        execution_failed);
+    return !*execution_failed && *return_code == 0;
+}
+
+static std::string zigLLVMFormatZllvmFailure(const ZigLLVMZllvmHook &hook, const char *failure_category,
+    const char *ir_path, const char *object_path, const Triple &target_triple, StringRef command,
+    bool execution_failed, int rc, const std::string &err_msg)
+{
+    std::string message = "z_llvm object emission failed";
+    message += " failure_category=";
+    message += failure_category;
+    message += " pipeline=";
+    message += zigLLVMZllvmPipelineName(hook.pipeline);
+    message += " mode=";
+    message += hook.mode;
+    message += " case_id=";
+    message += hook.case_id;
+    message += " wrapper=";
+    message += hook.wrapper;
+    message += " ir=";
+    message += ir_path;
+    message += " obj=";
+    message += object_path;
+    message += " target=";
+    message += target_triple.str();
+    message += " command=";
+    message += command.str();
+    if (execution_failed)
+        message += " execution_failed=true";
+    message += " exit_code=";
+    message += std::to_string(rc);
+    if (!err_msg.empty()) {
+        message += " error=";
+        message += err_msg;
+    }
+    return message;
+}
+
+static bool zigLLVMRunZllvmObject(const char *ir_path, const char *object_path, const char *optimized_ir_path,
+    const Triple &target_triple, const ZigLLVMZllvmHook &hook, char **error_message)
+{
+    std::optional<std::string> zllvm_exe = sys::Process::GetEnv("ZLLVM_EXE");
+    if (!zllvm_exe || zllvm_exe->empty()) {
+        return zigLLVMSetError(error_message,
+            "ZIG_USE_ZLLVM_OBJECT=1 requires ZLLVM_EXE=/path/to/z_llvm for object emission");
+    }
+
+    std::string zllvm_target = "x86_64-unknown-linux-gnu";
+    std::string target_arg = "--target=";
+    target_arg += zllvm_target;
+    const char *object_input_ir = ir_path;
+    if (hook.pipeline == ZigLLVMZllvmPipeline::PreOpt) {
+        std::string passes_arg = "--passes=";
+        passes_arg += hook.passes;
+        std::array<StringRef, 4> opt_args = {
+            StringRef(*zllvm_exe),
+            StringRef(passes_arg),
+            StringRef("--input-limit=67108864"),
+            StringRef(ir_path),
+        };
+        std::string err_msg;
+        bool execution_failed = false;
+        int rc = 0;
+        std::string command = *zllvm_exe + " " + passes_arg + " --input-limit=67108864 " + ir_path;
+        if (!zigLLVMRunZllvmCommand(StringRef("z_llvm optimize"), StringRef(*zllvm_exe),
+            ArrayRef<StringRef>(opt_args), optimized_ir_path, &err_msg, &execution_failed, &rc))
+        {
+            return zigLLVMSetError(error_message, zigLLVMFormatZllvmFailure(hook, "optimizer",
+                ir_path, object_path, target_triple, StringRef(command), execution_failed, rc, err_msg));
+        }
+        object_input_ir = optimized_ir_path;
+    }
+
+    std::array<StringRef, 5> emit_args = {
+        StringRef(*zllvm_exe),
+        StringRef("--emit=obj"),
+        StringRef(target_arg),
+        StringRef("--input-limit=67108864"),
+        StringRef(object_input_ir),
+    };
+    std::string err_msg;
+    bool execution_failed = false;
+    int rc = 0;
+    std::string emit_command = *zllvm_exe + " --emit=obj " + target_arg + " --input-limit=67108864 " + object_input_ir;
+    if (zigLLVMRunZllvmCommand(StringRef("z_llvm object emit"), StringRef(*zllvm_exe),
+        ArrayRef<StringRef>(emit_args), object_path, &err_msg, &execution_failed, &rc))
+    {
+        zigLLVMWriteZllvmMarker(hook, ir_path, object_path, target_triple, StringRef(zllvm_target));
+        return false;
+    }
+
+    return zigLLVMSetError(error_message, zigLLVMFormatZllvmFailure(hook, "object",
+        object_input_ir, object_path, target_triple, StringRef(emit_command), execution_failed, rc, err_msg));
+}
 
 LLVMTargetMachineRef ZigLLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,
     const char *CPU, const char *Features, LLVMCodeGenOptLevel Level, LLVMRelocMode Reloc,
@@ -225,11 +476,22 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options)
 {
+    *error_message = nullptr;
     TimePassesIsEnabled = options->time_report_out != nullptr;
 
     raw_fd_ostream *dest_asm_ptr = nullptr;
     raw_fd_ostream *dest_bin_ptr = nullptr;
     raw_fd_ostream *dest_bitcode_ptr = nullptr;
+    Module &llvm_module = *unwrap(module_ref);
+    Triple target_triple(llvm_module.getTargetTriple());
+    const bool use_zllvm_object = zigLLVMShouldUseZllvmObject(options, target_triple, error_message);
+    if (*error_message != nullptr) {
+        return true;
+    }
+    ZigLLVMZllvmHook zllvm_hook = {};
+    if (use_zllvm_object && zigLLVMResolveZllvmHook(&zllvm_hook, error_message)) {
+        return true;
+    }
 
     if (options->asm_filename) {
         std::error_code EC;
@@ -239,7 +501,7 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
             return true;
         }
     }
-    if (options->bin_filename) {
+    if (options->bin_filename && !use_zllvm_object) {
         std::error_code EC;
         dest_bin_ptr = new(std::nothrow) raw_fd_ostream(options->bin_filename, EC, sys::fs::OF_None);
         if (EC) {
@@ -279,8 +541,6 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
         target_machine.setMachineOutliner(false);
     }
 
-    Module &llvm_module = *unwrap(module_ref);
-
     // Pipeline configurations
     PipelineTuningOptions pipeline_opts;
     pipeline_opts.LoopUnrolling = !options->is_debug;
@@ -308,7 +568,6 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
       return pass_builder.buildDefaultAAPipeline();
     });
 
-    Triple target_triple(llvm_module.getTargetTriple());
     auto tlii = std::make_unique<TargetLibraryInfoImpl>(target_triple);
     function_am.registerPass([&] { return TargetLibraryAnalysis(*tlii); });
 
@@ -404,21 +663,54 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
         }
     }
 
-    // Optimization phase
-    module_pm.run(llvm_module, module_am);
+    if (use_zllvm_object) {
+        std::string zllvm_ir_path_storage;
+        std::string zllvm_optimized_ir_path_storage;
+        const bool preopt = zllvm_hook.pipeline == ZigLLVMZllvmPipeline::PreOpt;
+        const char *zllvm_ir_path = preopt ? nullptr : options->llvm_ir_filename;
+        if (zllvm_ir_path == nullptr) {
+            zllvm_ir_path_storage = options->bin_filename;
+            zllvm_ir_path_storage += preopt ? ".zllvm.preopt.ll" : ".zllvm.ll";
+            zllvm_ir_path = zllvm_ir_path_storage.c_str();
+        }
+        zllvm_optimized_ir_path_storage = options->bin_filename;
+        zllvm_optimized_ir_path_storage += ".zllvm.optimized.ll";
+        const char *zllvm_optimized_ir_path = zllvm_optimized_ir_path_storage.c_str();
 
-    // Code generation phase
-    codegen_pm.run(llvm_module);
-
-    if (options->llvm_ir_filename) {
-        if (LLVMPrintModuleToFile(module_ref, options->llvm_ir_filename, error_message)) {
+        if (preopt) {
+            if (LLVMPrintModuleToFile(module_ref, zllvm_ir_path, error_message)) {
+                return true;
+            }
+        } else {
+            // Optimization phase
+            module_pm.run(llvm_module, module_am);
+            if (LLVMPrintModuleToFile(module_ref, zllvm_ir_path, error_message)) {
+                return true;
+            }
+        }
+        if (zigLLVMRunZllvmObject(zllvm_ir_path, options->bin_filename, zllvm_optimized_ir_path,
+            target_triple, zllvm_hook, error_message))
+        {
             return true;
+        }
+    } else {
+        // Optimization phase
+        module_pm.run(llvm_module, module_am);
+
+        // Code generation phase
+        codegen_pm.run(llvm_module);
+
+        if (options->llvm_ir_filename) {
+            if (LLVMPrintModuleToFile(module_ref, options->llvm_ir_filename, error_message)) {
+                return true;
+            }
+        }
+
+        if (dest_bin && options->lto) {
+            WriteBitcodeToFile(llvm_module, *dest_bin);
         }
     }
 
-    if (dest_bin && options->lto) {
-        WriteBitcodeToFile(llvm_module, *dest_bin);
-    }
     if (dest_bitcode) {
         WriteBitcodeToFile(llvm_module, *dest_bitcode);
     }
