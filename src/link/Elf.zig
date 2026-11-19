@@ -313,11 +313,15 @@ pub fn createEmpty(
 
     // What path should this ELF linker code output to?
     const sub_path = emit.sub_path;
-    self.base.file = try emit.root_dir.handle.createFile(io, sub_path, .{
-        .truncate = true,
-        .read = true,
-        .permissions = link.File.determinePermissions(output_mode, link_mode),
-    });
+    // The explicit object provider can fail before any final link takes place.
+    // A directly requested executable is published after the native ELF flush.
+    if (!(comp.config.zllvm_provider != null and comp.cache_use == .none and output_mode == .Exe)) {
+        self.base.file = try emit.root_dir.handle.createFile(io, sub_path, .{
+            .truncate = true,
+            .read = true,
+            .permissions = link.File.determinePermissions(output_mode, link_mode),
+        });
+    }
 
     const gpa = comp.gpa;
 
@@ -754,10 +758,46 @@ pub fn flush(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std
     const sub_prog_node = prog_node.start("ELF Flush", 0);
     defer sub_prog_node.end();
 
-    return flushInner(self, arena, tid) catch |err| switch (err) {
+    const result = if (self.base.file == null)
+        self.flushStagedExecutable(arena, tid)
+    else
+        self.flushInner(arena, tid);
+    return result catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("ELF flush failed: {t}", .{e}),
     };
+}
+
+fn flushStagedExecutable(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {
+    const comp = self.base.comp;
+    const io = comp.io;
+    assert(comp.config.zllvm_provider != null and comp.cache_use == .none and comp.config.output_mode == .Exe);
+    const emit = self.base.emit;
+    var dir = try emit.root_dir.handle.openDir(io, std.fs.path.dirname(emit.sub_path) orelse ".", .{});
+    defer dir.close(io);
+
+    while (true) {
+        var nonce: u64 = undefined;
+        io.random(@ptrCast(&nonce));
+        const temporary = std.fmt.hex(nonce);
+        const staged_file = dir.createFile(io, &temporary, .{
+            .exclusive = true,
+            .read = true,
+            .permissions = link.File.determinePermissions(.Exe, comp.config.link_mode),
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        errdefer dir.deleteFile(io, &temporary) catch {};
+        {
+            self.base.file = staged_file;
+            defer self.base.file = null;
+            defer staged_file.close(io);
+            try self.flushInner(arena, tid);
+            if (comp.link_diags.hasErrors()) return error.AlreadyReported;
+        }
+        return dir.rename(&temporary, dir, std.fs.path.basename(emit.sub_path), io);
+    }
 }
 
 fn flushInner(self: *Elf, arena: Allocator, tid: Zcu.PerThread.Id) !void {

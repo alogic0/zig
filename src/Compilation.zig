@@ -2283,6 +2283,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 // Synchronize with other matching comments: ZigOnlyHashStuff
                 hash.add(use_llvm);
                 hash.add(options.config.use_lib_llvm);
+                if (options.config.zllvm_provider) |provider| provider.addToCacheHash(&hash);
                 hash.add(options.config.use_lld);
                 hash.add(options.config.use_new_linker);
                 hash.add(options.config.dll_export_fns);
@@ -3271,7 +3272,7 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                 .lto = comp.config.lto,
             }) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
-                error.AlreadyReported => {},
+                error.AlreadyReported => return,
             };
 
             if (zcu_obj_path) |path| {
@@ -3398,6 +3399,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
 
     man.hash.add(comp.config.use_llvm);
     man.hash.add(comp.config.use_lib_llvm);
+    if (comp.config.zllvm_provider) |provider| provider.addToCacheHash(&man.hash);
     man.hash.add(comp.config.use_lld);
     man.hash.add(comp.config.use_new_linker);
     man.hash.add(comp.config.is_test);
@@ -7381,6 +7383,7 @@ fn buildOutputFromZig(
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
         .any_error_tracing = false,
         .root_error_tracing = false,
+        .zllvm_provider = comp.config.zllvm_provider,
         .lto = if (options.allow_lto) comp.config.lto else .none,
     }) catch |err| {
         comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: failed to resolve compilation config: {t}", .{ misc_task_tag, err });

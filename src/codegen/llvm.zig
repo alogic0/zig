@@ -371,7 +371,7 @@ pub const Object = struct {
         const diags = &comp.link_diags;
 
         try o.writeZllvmAirExport(io);
-        if (try o.emitZllvmIrWriterObject(io, options)) return;
+        if (comp.config.zllvm_provider == null and try o.emitZllvmIrWriterObject(io, options)) return;
         if (options.bin_path == null and
             options.asm_path == null and
             options.post_ir_path == null and
@@ -537,6 +537,13 @@ pub const Object = struct {
             }
 
             try o.builder.addNamedMetadata(try o.builder.string("llvm.module.flags"), module_flags.items);
+        }
+
+        if (comp.config.zllvm_provider) |provider| {
+            if (options.asm_path != null or options.pre_bc_path != null or options.post_bc_path != null)
+                return diags.fail("z_llvm object emission does not support assembly or bitcode output", .{});
+            const bin = options.bin_path orelse return diags.fail("z_llvm object emission requires a binary output", .{});
+            return provider.emit(comp, &o.builder, bin, options.pre_ir_path, options.post_ir_path);
         }
 
         const target_triple_sentinel =

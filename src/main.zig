@@ -573,6 +573,7 @@ const compile_usage =
     \\  --libc [file]                    Provide a file which specifies libc paths
     \\  -x [language]                    Treat subsequent input files as having type <language>
     \\  --error-limit [num]              Set the maximum amount of distinct error values
+    \\  --zllvm-object-provider [path]   Compile finalized x86_64 Linux GNU ReleaseFast IR with z_llvm
     \\  -fllvm                           Force using LLVM as the codegen backend
     \\  -fno-llvm                        Prevent using LLVM as the codegen backend
     \\  -flibllvm                        Force using the LLVM API in the codegen backend
@@ -1580,6 +1581,10 @@ fn buildOutputType(
                         mod_opts.fuzz = true;
                     } else if (mem.eql(u8, arg, "-fno-fuzz")) {
                         mod_opts.fuzz = false;
+                    } else if (mem.eql(u8, arg, "--zllvm-object-provider")) {
+                        const path = args_iter.nextOrFatal();
+                        create_module.opts.zllvm_provider = Compilation.Config.ZllvmProvider.init(arena, io, path) catch |err|
+                            fatal("unable to identify z_llvm object provider '{s}': {t}", .{ path, err });
                     } else if (mem.eql(u8, arg, "-fllvm")) {
                         create_module.opts.use_llvm = true;
                     } else if (mem.eql(u8, arg, "-fno-llvm")) {
@@ -4310,6 +4315,7 @@ fn createModule(
             error.EmittingLlvmModuleRequiresLlvmBackend => fatal("emitting an LLVM module requires using the LLVM backend", .{}),
             error.LlvmLacksTargetSupport => fatal("LLVM lacks support for the specified target", .{}),
             error.ZigLacksTargetSupport => fatal("compiler backend unavailable for the specified target", .{}),
+            error.UnsupportedZllvmProviderConfig => fatal("the z_llvm object provider requires x86_64-linux-gnu ReleaseFast binary emission with the Builder and native ELF linker; incremental compilation, the new linker, libLLVM and LTO are unsupported", .{}),
             error.EmittingBinaryRequiresLlvmLibrary => fatal("producing machine code via LLVM requires using the LLVM library", .{}),
             error.LldIncompatibleObjectFormat => fatal("using LLD to link {s} files is unsupported", .{@tagName(target.ofmt)}),
             error.LldIncompatibleWithSelfHostedBackend => fatal("self-hosted backends do not support linking with LLD", .{}),

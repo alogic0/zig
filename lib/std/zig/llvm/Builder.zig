@@ -9686,8 +9686,11 @@ pub const Metadata = packed struct(u32) {
                 .raw => |node| try w.writeAll(node),
             }
         }
+        /// Some debug records require the field even when its reference is null.
+        const RequiredRef = struct { value: Metadata.Optional };
+
         inline fn fmt(formatter: *Formatter, prefix: []const u8, node: anytype, special: ?FormatFlags) switch (@TypeOf(node)) {
-            Metadata, Metadata.Optional, ?Metadata => Allocator.Error,
+            Metadata, Metadata.Optional, ?Metadata, RequiredRef => Allocator.Error,
             else => error{},
         }!std.fmt.Alt(FormatData, format) {
             const Node = @TypeOf(node);
@@ -9719,6 +9722,7 @@ pub const Metadata = packed struct(u32) {
                     .bool => .{ .bool = some },
                     .@"struct" => switch (Some) {
                         DIFlags => .{ .di_flags = some },
+                        RequiredRef => if (some.value.unwrap()) |ref| try formatter.refUnwrapped(ref) else .{ .raw = "null" },
                         Metadata => switch (some.kind) {
                             .string => .{ .string = some.toString() },
                             .node, .forward => try formatter.refUnwrapped(some.unwrap(formatter.builder)),
@@ -11191,7 +11195,7 @@ pub fn print(self: *Builder, w: *Writer) (Writer.Error || Allocator.Error)!void 
                             .none => {},
                             .unpredictable => try w.writeAll(", !unpredictable !{}"),
                             _ => try w.print("{f}", .{
-                                try metadata_formatter.fmt(", !prof ", extra.weights.toMetadata(), null),
+                                try metadata_formatter.fmt("!prof ", extra.weights.toMetadata(), null),
                             }),
                         }
                     },
@@ -11749,7 +11753,7 @@ pub fn print(self: *Builder, w: *Writer) (Writer.Error || Allocator.Error)!void 
                     try metadata_formatter.specialized(.@"!", .DISubroutineType, .{
                         .flags = null,
                         .cc = null,
-                        .types = extra.types_tuple,
+                        .types = Metadata.Formatter.RequiredRef{ .value = extra.types_tuple },
                     }, w);
                 },
                 .enumerator_unsigned,

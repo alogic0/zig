@@ -1,0 +1,132 @@
+//! Object generation for a finalized Zig LLVM Builder, without a libLLVM module.
+const std = @import("std");
+const Compilation = @import("Compilation.zig");
+const link = @import("link.zig");
+const Io = std.Io;
+const Provider = @This();
+
+path: []const u8,
+sha256: [32]u8,
+
+const optimize_args = [_][]const u8{"--passes=zig-release-fast-accepted"};
+const emit_args = [_][]const u8{
+    "--emit=obj",                    "--generic-cfg-selector",            "--codegen-reachable",
+    "--report-all-codegen-failures", "--target=x86_64-unknown-linux-gnu",
+};
+
+pub fn init(arena: std.mem.Allocator, io: Io, path: []const u8) !Provider {
+    const resolved = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
+    const file = try Io.Dir.openFileAbsolute(io, resolved, .{});
+    defer file.close(io);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var reader = file.reader(io, &.{});
+    var buffer: [32768]u8 = undefined;
+    while (true) {
+        const n = try reader.interface.readSliceShort(&buffer);
+        hash.update(buffer[0..n]);
+        if (n < buffer.len) break;
+    }
+    return .{ .path = resolved, .sha256 = hash.finalResult() };
+}
+
+pub fn addToCacheHash(provider: Provider, hash: *std.Build.Cache.HashHelper) void {
+    hash.addBytes("zig-finalized-builder-zllvm-object");
+    hash.addBytes(provider.path);
+    hash.addBytes(&provider.sha256);
+    hash.addListOfBytes(&optimize_args);
+    hash.addListOfBytes(&emit_args);
+}
+
+pub fn emit(
+    provider: Provider,
+    comp: *Compilation,
+    builder: *std.zig.llvm.Builder,
+    object_path: []const u8,
+    verbose_ir: ?[]const u8,
+    emit_ir: ?[]const u8,
+) link.Error!void {
+    const io = comp.io;
+    const cwd: Io.Dir = .cwd();
+    const diags = &comp.link_diags;
+    var arena_state = std.heap.ArenaAllocator.init(comp.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var nonce: u64 = undefined;
+    io.random(@ptrCast(&nonce));
+    const raw_path = try std.fmt.allocPrint(arena, "{s}.{s}.builder.ll", .{ object_path, std.fmt.hex(nonce) });
+    const opt_path = try std.fmt.allocPrint(arena, "{s}.{s}.optimized.ll", .{ object_path, std.fmt.hex(nonce) });
+    const raw = cwd.createFile(io, raw_path, .{ .exclusive = true }) catch |err|
+        return diags.fail("unable to create Builder IR '{s}': {t}", .{ raw_path, err });
+    defer cwd.deleteFile(io, raw_path) catch {};
+    {
+        defer raw.close(io);
+        var buffer: [16384]u8 = undefined;
+        builder.printToFile(io, raw, &buffer) catch |err|
+            return diags.fail("unable to serialize finalized Builder for '{s}': {t}", .{ comp.root_name, err });
+    }
+    if (verbose_ir) |path| {
+        if (std.mem.eql(u8, path, "-")) {
+            var buffer: [16384]u8 = undefined;
+            builder.printToFile(io, .stderr(), &buffer) catch |err|
+                return diags.fail("unable to print finalized Builder: {t}", .{err});
+        } else cwd.copyFile(raw_path, cwd, path, io, .{}) catch |err|
+            return diags.fail("unable to write finalized Builder to '{s}': {t}", .{ path, err });
+    }
+
+    const optimized = cwd.createFile(io, opt_path, .{ .exclusive = true }) catch |err|
+        return diags.fail("unable to create optimized IR '{s}': {t}", .{ opt_path, err });
+    defer cwd.deleteFile(io, opt_path) catch {};
+    {
+        defer optimized.close(io);
+        try run(provider, comp, arena, "optimizer", &optimize_args, raw_path, optimized);
+    }
+    if (emit_ir) |path| {
+        cwd.copyFile(opt_path, cwd, path, io, .{}) catch |err|
+            return diags.fail("unable to emit optimized IR '{s}': {t}", .{ path, err });
+    }
+
+    var object = cwd.createFileAtomic(io, object_path, .{ .replace = true }) catch |err|
+        return diags.fail("unable to create z_llvm object '{s}': {t}", .{ object_path, err });
+    defer object.deinit(io);
+    try run(provider, comp, arena, "object emitter", &emit_args, opt_path, object.file);
+    object.replace(io) catch |err|
+        return diags.fail("unable to publish z_llvm object '{s}': {t}", .{ object_path, err });
+}
+
+fn run(
+    provider: Provider,
+    comp: *Compilation,
+    arena: std.mem.Allocator,
+    stage: []const u8,
+    flags: []const []const u8,
+    input: []const u8,
+    output: Io.File,
+) link.Error!void {
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    const st = Io.Dir.cwd().statFile(io, input, .{}) catch |err|
+        return diags.fail("unable to stat z_llvm {s} input '{s}': {t}", .{ stage, input, err });
+    const argv = try arena.alloc([]const u8, flags.len + 3);
+    argv[0] = provider.path;
+    @memcpy(argv[1..][0..flags.len], flags);
+    argv[argv.len - 2] = try std.fmt.allocPrint(arena, "--input-limit={d}", .{st.size +| 1});
+    argv[argv.len - 1] = input;
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .{ .file = output },
+        .stderr = .pipe,
+    }) catch |err| return diags.fail("unable to start z_llvm {s} '{s}': {t}", .{ stage, provider.path, err });
+    defer child.kill(io);
+    var buffer: [4096]u8 = undefined;
+    var stderr = child.stderr.?.readerStreaming(io, &buffer);
+    const diagnostic = stderr.interface.allocRemaining(arena, .limited(32 * 1024 * 1024)) catch |err|
+        return diags.fail("unable to read z_llvm {s} diagnostic: {t}", .{ stage, err });
+    const term = child.wait(io) catch |err|
+        return diags.fail("unable to wait for z_llvm {s}: {t}", .{ stage, err });
+    switch (term) {
+        .exited => |code| if (code != 0) return diags.fail("z_llvm {s} for '{s}' exited {d}: {s}", .{ stage, comp.root_name, code, diagnostic }),
+        else => return diags.fail("z_llvm {s} for '{s}' terminated {any}: {s}", .{ stage, comp.root_name, term, diagnostic }),
+    }
+}

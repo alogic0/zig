@@ -41,6 +41,8 @@ any_fuzz: bool,
 use_llvm: bool,
 /// Whether or not the LLVM library API will be used by the LLVM backend.
 use_lib_llvm: bool,
+/// Executable and identity used by the finalized Builder object pipeline.
+zllvm_provider: ?ZllvmProvider,
 /// If this is true then linker code is responsible for outputting an object
 /// file and then using LLD to link it together with the link options and other
 /// objects. Otherwise (depending on `use_llvm`) linker code directly outputs
@@ -102,6 +104,7 @@ pub const Options = struct {
     link_libunwind: ?bool = null,
     use_llvm: ?bool = null,
     use_lib_llvm: ?bool = null,
+    zllvm_provider: ?ZllvmProvider = null,
     use_lld: ?bool = null,
     use_clang: ?bool = null,
     use_new_linker: ?bool = null,
@@ -129,6 +132,7 @@ pub const ResolveError = error{
     LlvmLacksTargetSupport,
     ZigLacksTargetSupport,
     EmittingBinaryRequiresLlvmLibrary,
+    UnsupportedZllvmProviderConfig,
     LldIncompatibleObjectFormat,
     LldIncompatibleWithSelfHostedBackend,
     LtoRequiresLld,
@@ -158,6 +162,13 @@ pub const ResolveError = error{
 
 pub fn resolve(options: Options) ResolveError!Config {
     const target = &options.resolved_target.result;
+    if (options.zllvm_provider != null) {
+        if (!options.have_zcu or !options.emit_bin or options.root_optimize_mode != .fast or
+            target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or target.ofmt != .elf or
+            options.use_llvm == false or options.use_lib_llvm == true or options.use_lld == true or
+            options.incremental or options.use_new_linker == true or
+            (options.lto orelse .none) != .none) return error.UnsupportedZllvmProviderConfig;
+    }
 
     // WASI-only. Resolve the optional exec-model option, defaults to command.
     if (target.os.tag != .wasi and options.wasi_exec_model != null)
@@ -193,7 +204,7 @@ pub fn resolve(options: Options) ResolveError!Config {
             if (options.use_lib_llvm == true) return error.LlvmLibraryUnavailable;
             break :b false;
         }
-        break :b options.use_lib_llvm orelse true;
+        break :b options.use_lib_llvm orelse (options.zllvm_provider == null);
     };
 
     const root_optimize_mode = options.root_optimize_mode orelse .debug;
@@ -349,6 +360,7 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b true;
         }
 
+        if (options.zllvm_provider != null) break :b true;
         if (options.use_llvm) |x| break :b x;
 
         // If we cannot use LLVM libraries, then our own backends will be a
@@ -371,7 +383,7 @@ pub fn resolve(options: Options) ResolveError!Config {
     const backend = target_util.zigBackend(target, use_llvm);
 
     if (options.emit_bin and options.have_zcu) {
-        if (!use_lib_llvm and use_llvm) {
+        if (!use_lib_llvm and use_llvm and options.zllvm_provider == null) {
             // Explicit request to use LLVM to produce an object file, but without
             // using LLVM libraries. Impossible.
             return error.EmittingBinaryRequiresLlvmLibrary;
@@ -385,6 +397,7 @@ pub fn resolve(options: Options) ResolveError!Config {
 
     // Make a decision on whether to use LLD or our own linker.
     const use_lld = b: {
+        if (options.zllvm_provider != null) break :b false;
         if (!target_util.hasLldSupport(target.ofmt)) {
             if (options.use_lld == true) return error.LldIncompatibleObjectFormat;
             break :b false;
@@ -572,6 +585,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         .c_frontend = c_frontend,
         .use_llvm = use_llvm,
         .use_lib_llvm = use_lib_llvm,
+        .zllvm_provider = options.zllvm_provider,
         .use_lld = use_lld,
         .wasi_exec_model = wasi_exec_model,
         .debug_format = debug_format,
@@ -585,5 +599,6 @@ pub fn resolve(options: Options) ResolveError!Config {
 const std = @import("std");
 const Module = @import("../Module.zig");
 const Config = @This();
+pub const ZllvmProvider = @import("../ZllvmProvider.zig");
 const target_util = @import("../target.zig");
 const build_options = @import("build_options");
