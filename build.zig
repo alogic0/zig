@@ -225,6 +225,13 @@ pub fn build(b: *std.Build) !void {
 
     const use_llvm = b.option(bool, "use-llvm", "Use the llvm backend");
     exe.use_llvm = use_llvm;
+    if (b.option(std.Build.LazyPath, "zllvm-object-provider", "Use this z_llvm executable to emit the Zig compiler object")) |provider| {
+        if (@hasDecl(std.Build.Step.Compile, "setZllvmObjectProvider")) {
+            exe.setZllvmObjectProvider(provider);
+        } else {
+            exe.step.dependOn(&b.addFail("-Dzllvm-object-provider requires a Zig build runner with object-provider support").step);
+        }
+    }
 
     if (no_bin) {
         b.getInstallStep().dependOn(&exe.step);

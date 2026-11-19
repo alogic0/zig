@@ -748,6 +748,7 @@ pub const Step = extern struct {
         generated_llvm_bc: Storage.FlagOptional(.flags4, .generated_llvm_bc, GeneratedFileIndex),
         generated_llvm_ir: Storage.FlagOptional(.flags4, .generated_llvm_ir, GeneratedFileIndex),
         generated_h: Storage.FlagOptional(.flags4, .generated_h, GeneratedFileIndex),
+        zllvm_object_provider: Storage.FlagOptional(.flags4, .zllvm_object_provider, LazyPath.Index),
 
         pub const InstalledHeader = union(@This().Tag) {
             file: File,
@@ -1033,7 +1034,8 @@ pub const Step = extern struct {
             generated_llvm_ir: bool,
             generated_h: bool,
             incremental: DefaultingBool,
-            _: u7 = 0,
+            zllvm_object_provider: bool,
+            _: u6 = 0,
         };
 
         pub fn isDynamicLibrary(compile: *const Compile) bool {

@@ -958,6 +958,8 @@ pub const Object = struct {
         const comp = o.zcu.comp;
         const diags = &comp.link_diags;
         const export_path = comp.environ_map.get("ZLLVM_AIR_EXPORT_PATH") orelse return;
+        if (!build_options.enable_debug_extensions)
+            return diags.fail("ZLLVM_AIR_EXPORT_PATH requires a compiler built with debug extensions", .{});
         const target = o.builder.target_triple.slice(&o.builder) orelse "-";
         const root_source = o.zcu.main_mod.root_src_path;
         const wrapper = comp.environ_map.get("ZLLVM_WRAPPER") orelse root_source;
@@ -1062,6 +1064,7 @@ pub const Object = struct {
         air: *const Air,
         liveness: *const ?Air.Liveness,
     ) error{OutOfMemory}!void {
+        if (!build_options.enable_debug_extensions) return;
         if (o.zcu.comp.environ_map.get("ZLLVM_AIR_EXPORT_PATH") == null) return;
 
         if (o.zcu.comp.environ_map.get("ZLLVM_DISABLE_AGGREGATE_LAYOUT_FACTS") == null) {

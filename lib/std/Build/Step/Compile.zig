@@ -199,6 +199,8 @@ force_undefined_symbols: std.array_hash_map.String(void),
 stack_size: ?u64 = null,
 
 use_llvm: ?bool,
+/// Executable supplied to Zig's --zllvm-object-provider option.
+zllvm_object_provider: ?LazyPath = null,
 use_lld: ?bool,
 use_new_linker: ?bool,
 
@@ -566,6 +568,12 @@ pub fn addObjCopy(cs: *Compile, options: Step.ObjCopy.Options) *Step.ObjCopy {
         }
     }
     return b.addObjCopy(cs.getEmittedBin(), copy);
+}
+
+pub fn setZllvmObjectProvider(compile: *Compile, provider: LazyPath) void {
+    const graph = compile.step.owner.graph;
+    compile.zllvm_object_provider = provider.dupe(graph);
+    provider.addStepDependencies(&compile.step);
 }
 
 pub fn setLinkerScript(compile: *Compile, source: LazyPath) void {

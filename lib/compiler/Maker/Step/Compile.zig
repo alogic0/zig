@@ -192,6 +192,12 @@ fn lowerZigArgs(
     try addFlag(gpa, zig_args, "llvm", conf_comp.flags2.use_llvm.toBool());
     try addFlag(gpa, zig_args, "lld", conf_comp.flags2.use_lld.toBool());
     try addFlag(gpa, zig_args, "new-linker", conf_comp.flags2.use_new_linker.toBool());
+    if (conf_comp.zllvm_object_provider.value) |provider| {
+        try zig_args.appendSlice(gpa, &.{
+            "--zllvm-object-provider",
+            try maker.resolveLazyPathIndexAbs(arena, provider, compile_index),
+        });
+    }
 
     const root_module = conf_comp.root_module.get(conf);
 

@@ -217,6 +217,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             .generated_llvm_bc = c.generated_llvm_bc != .none,
                             .generated_llvm_ir = c.generated_llvm_ir != .none,
                             .generated_h = c.generated_h != .none,
+                            .zllvm_object_provider = c.zllvm_object_provider != null,
                             .incremental = .init(c.incremental),
                         },
                         .root_module = try s.addModule(c.root_module),
@@ -271,6 +272,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                         .generated_llvm_bc = .{ .value = c.generated_llvm_bc.unwrap() },
                         .generated_llvm_ir = .{ .value = c.generated_llvm_ir.unwrap() },
                         .generated_h = .{ .value = c.generated_h.unwrap() },
+                        .zllvm_object_provider = .{ .value = try s.addOptionalLazyPath(c.zllvm_object_provider) },
                     });
                 },
                 .install_artifact => e: {
