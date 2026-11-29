@@ -181,32 +181,76 @@ fn extension(c: anytype, qt: QT) ?B.Attribute {
     return if (repr.signedness(comp) == .signed) .signext else .zeroext;
 }
 
-// A non-prototype C declaration can still name a known zero-parameter
-// definition. Only that resolved definition supplies a fixed ABI.
-fn hasEmptyDefinition(c: anytype, n: N) bool {
-    var node = n;
-    if (n.get(c.tree) == .call_expr) node = n.get(c.tree).call_expr.callee;
+fn functionName(c: anytype, n: N) ?[]const u8 {
+    var node = if (n.get(c.tree) == .call_expr) n.get(c.tree).call_expr.callee else n;
     while (true) switch (node.get(c.tree)) {
         .paren_expr => |p| node = p.operand,
         .cast => |p| if (p.kind == .function_to_pointer) {
             node = p.operand;
-        } else return false,
+        } else return null,
         .decl_ref_expr => |ref| node = ref.decl,
-        .function => |decl| {
-            const def = if (decl.body != null) decl else (decl.definition orelse return false).get(c.tree).function;
-            const ty = def.qt.get(c.tree.comp, .func) orelse return false;
-            return def.body != null and ty.params.len == 0 and ty.kind != .variadic;
-        },
-        else => return false,
+        .function => |decl| return c.tree.tokSlice(decl.name_tok),
+        else => return null,
     };
 }
 
-pub fn signature(c: anytype, f: Func, n: N) Error!Signature {
+// In C before C23, () leaves the parameters unspecified. A definition
+// with an empty list has zero parameters. A weak alias shares its target's
+// fixed ABI, while an unresolved call uses the SysV promoted-argument ABI.
+fn effectiveFunction(c: anytype, original: Func, n: N) Error!Func {
+    if (original.kind != .old_style) return original;
+    if (original.params.len != 0) return c.fail(n, "unsupported named K&R function parameters", .{});
+    switch (original.cc) {
+        .default, .cdecl, .sysv_abi => {},
+        else => return c.fail(n, "unsupported C calling convention", .{}),
+    }
+    const comp = c.tree.comp;
+    var name = functionName(c, n);
+    var remaining = c.file_declarations.count();
+    while (name) |current| {
+        const decls = c.file_declarations.get(current) orelse break;
+        if (remaining == 0) return c.fail(n, "cyclic C alias", .{});
+        remaining -= 1;
+        name = null;
+        for (decls.items) |decl_node| {
+            const decl = switch (decl_node.get(c.tree)) {
+                .function => |f| f,
+                else => return c.fail(n, "C function alias targets an object", .{}),
+            };
+            var found = decl.qt.get(comp, .func).?;
+            if (!original.return_type.eql(found.return_type, comp)) return c.fail(n, "incompatible non-prototype C function return type", .{});
+            if (found.kind == .old_style and found.params.len != 0)
+                return c.fail(n, "unsupported named K&R function parameters", .{});
+            if (found.kind != .old_style or decl.body != null) {
+                if (found.kind == .variadic) return c.fail(n, "incompatible variadic prototype for non-prototype C function", .{});
+                for (found.params) |p| {
+                    if ((p.qt.isRealInt(comp) and p.qt.bitSizeof(comp) < QT.int.bitSizeof(comp)) or
+                        p.qt.get(comp, .float) == .float)
+                        return c.fail(n, "non-prototype C function parameter changes under default argument promotion", .{});
+                }
+                found.kind = .normal;
+                return found;
+            }
+            for (c.tree.attr_map.attrs(decl_node)) |ref| switch (c.tree.attr_map.get(ref).args) {
+                .alias => |target| name = target,
+                else => {},
+            };
+        }
+    }
+    var external = original;
+    external.kind = .variadic;
+    return external;
+}
+
+pub fn signature(c: anytype, original: Func, n: N) Error!Signature {
+    return functionSignature(c, try effectiveFunction(c, original, n), n);
+}
+
+fn functionSignature(c: anytype, f: Func, n: N) Error!Signature {
     switch (f.cc) {
         .default, .cdecl, .sysv_abi => {},
         else => return c.fail(n, "unsupported C calling convention", .{}),
     }
-    if (f.kind == .old_style and (f.params.len != 0 or !hasEmptyDefinition(c, n))) return c.fail(n, "unsupported old-style C function", .{});
     var attrs: B.FunctionAttributes.Wip = .{};
     defer attrs.deinit(c.b);
     const return_shape = try shape(c, f.return_type, n, null);
@@ -324,10 +368,11 @@ pub fn ret(c: anytype, n: N, qt: QT, src: B.Value) Error!void {
     }
 }
 
-pub fn call(c: anytype, n: N, node: Tree.Node.Call, f: Func) Error!B.Value {
+pub fn call(c: anytype, n: N, node: Tree.Node.Call, original: Func) Error!B.Value {
+    const f = try effectiveFunction(c, original, n);
     if (node.args.len < f.params.len or (f.kind != .variadic and node.args.len != f.params.len))
         return c.fail(n, "unsupported C call argument count", .{});
-    const sig = try signature(c, f, n);
+    const sig = try functionSignature(c, f, n);
     const comp = c.tree.comp;
     const rs = try shape(c, f.return_type, n, null);
     const slot = if (rs.kind != .scalar) try c.tempSlot(n, f.return_type) else .none;
@@ -341,6 +386,14 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, f: Func) Error!B.Value {
     const callee = try Expr.value(c, node.callee);
     for (node.args, 0..) |arg, i| {
         const qt = if (i < f.params.len) f.params[i].qt else arg.qt(c.tree);
+        if (original.kind == .old_style) {
+            // The parser performs default promotions. These are the promoted
+            // scalar classes qualified for calls with no visible prototype.
+            const actual = arg.qt(c.tree);
+            if (!(actual.isRealInt(comp) and actual.bitSizeof(comp) >= 32 and actual.bitSizeof(comp) <= 64) and
+                !actual.isPointer(comp) and actual.get(comp, .float) != .double)
+                return c.fail(arg, "unsupported promoted argument in a non-prototype C call", .{});
+        }
         const fixed_shape = try shape(c, qt, arg, &regs);
         const s = if (i >= f.params.len and storedAggregate(qt, comp)) blk: {
             // A single register-class eightbyte also uses scalar stack passing

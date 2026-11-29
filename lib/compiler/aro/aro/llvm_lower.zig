@@ -56,7 +56,7 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
     // type the translation unit never uses.
     for (tree.root_decls.items) |n| {
         const tok = switch (n.get(tree)) {
-            .function => |f| if (f.body == null and (f.static or tree.attr_map.attrs(n).len != 0)) f.name_tok else continue,
+            .function => |f| f.name_tok,
             .variable => |v| if (v.storage_class == .@"extern") v.name_tok else continue,
             else => continue,
         };
@@ -230,14 +230,7 @@ const Context = struct {
 
     fn declareFunction(c: *Context, n: Node.Index) Error!Builder.Function.Index {
         const f = n.get(c.tree).function;
-        var func = f.qt.base(c.tree.comp).type.func;
-        // An unprototyped declaration may be used as a function address. C
-        // calls still validate the original type at the call expression.
-        if (f.body == null and func.kind == .old_style and func.params.len == 0) {
-            if (f.definition) |def| {
-                func = def.get(c.tree).function.qt.base(c.tree.comp).type.func;
-            } else func.kind = .variadic;
-        }
+        const func = f.qt.base(c.tree.comp).type.func;
         const signature = try Abi.signature(c, func, n);
         const name = try c.b.strtabString(c.tree.tokSlice(f.name_tok));
         const idx = if (c.b.getGlobal(name)) |existing| switch (existing.ptrConst(c.b).kind) {
