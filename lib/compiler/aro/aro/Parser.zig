@@ -6882,6 +6882,7 @@ pub const Result = struct {
     /// Adjust types for binary operation, returns true if the result can and should be evaluated.
     fn adjustTypes(a: *Result, tok: TokenIndex, b: *Result, p: *Parser, kind: enum {
         integer,
+        shift,
         arithmetic,
         boolean_logic,
         relational,
@@ -6946,6 +6947,14 @@ pub const Result = struct {
         const a_sk = a.qt.scalarKind(p.comp);
         const b_sk = b.qt.scalarKind(p.comp);
 
+        // C 6.5.7: promote each operand independently. The promoted left
+        // operand alone determines the result type and permitted shift count.
+        if (kind == .shift) {
+            if (!a.qt.isRealInt(p.comp) or !b.qt.isRealInt(p.comp)) return a.invalidBinTy(tok, b, p);
+            try a.usualUnaryConversion(p, tok);
+            try b.usualUnaryConversion(p, tok);
+            return;
+        }
         if (a_sk.isInt() and b_sk.isInt()) {
             try a.usualArithmeticConversion(b, p, tok);
             return;
@@ -8229,8 +8238,7 @@ fn binaryExpr(p: *Parser, min_prec: Token.Precedence, eval: bool) Error!?Result 
                     },
                     .sub_assign_expr => try lhs_dummy.adjustTypes(operator, &rhs, p, .sub),
                     .add_assign_expr => try lhs_dummy.adjustTypes(operator, &rhs, p, .add),
-                    .shl_assign_expr,
-                    .shr_assign_expr,
+                    .shl_assign_expr, .shr_assign_expr => try lhs_dummy.adjustTypes(operator, &rhs, p, .shift),
                     .bit_and_assign_expr,
                     .bit_xor_assign_expr,
                     .bit_or_assign_expr,
@@ -8429,7 +8437,7 @@ fn binaryExpr(p: *Parser, min_prec: Token.Precedence, eval: bool) Error!?Result 
                     else => unreachable,
                 };
 
-                try lhs.adjustTypes(operator, &rhs, p, .integer);
+                try lhs.adjustTypes(operator, &rhs, p, .shift);
                 if (try lhs.shouldEval(&rhs, p, eval)) {
                     if (rhs.val.compare(.lt, .zero, p.comp)) {
                         try p.err(operator, .negative_shift_count, .{});

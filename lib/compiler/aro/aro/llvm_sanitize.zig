@@ -43,9 +43,10 @@ fn source(c: anytype, n: N) Error!B.Constant {
 fn descriptor(c: anytype, qt: QualType) Error!B.Constant {
     const comp = c.tree.comp;
     const int_ty = qt.isRealInt(comp);
+    const repr = if (qt.get(comp, .@"enum")) |e| e.tag orelse qt else qt;
     const kind: u16 = if (int_ty) 0 else if (qt.isFloat(comp)) 1 else 0xffff;
     const info: u16 = if (int_ty)
-        (@as(u16, std.math.log2_int(u64, qt.bitSizeof(comp))) << 1) | @intFromBool(qt.signedness(comp) == .signed)
+        (@as(u16, std.math.log2_int(u64, qt.sizeof(comp) * 8)) << 1) | @intFromBool(repr.signedness(comp) == .signed)
     else if (kind == 1) @intCast(qt.bitSizeof(comp)) else 0;
     var name: std.Io.Writer.Allocating = .init(comp.gpa);
     defer name.deinit();
@@ -136,6 +137,41 @@ pub fn negation(c: anytype, n: N, x: B.Value, qt: QualType) Error!B.Value {
     return result;
 }
 
+pub fn division(c: anytype, n: N, lhs: B.Value, rhs: B.Value, qt: QualType) Error!void {
+    const ty = lhs.typeOfWip(c.w);
+    var ok = try c.w.icmp(.ne, rhs, try c.b.intValue(ty, 0), "");
+    if (qt.signedness(c.tree.comp) == .signed) {
+        const bits = ty.scalarBits(c.b);
+        if (bits > 64) return c.fail(n, "unsupported wide C sanitizer operand", .{});
+        const min = @as(u64, 1) << @intCast(bits - 1);
+        const not_min = try c.w.icmp(.ne, lhs, try c.b.intValue(ty, min), "");
+        const not_neg_one = try c.w.icmp(.ne, rhs, try c.b.intValue(ty, -1), "");
+        ok = try c.w.bin(.@"and", ok, try c.w.bin(.@"or", not_min, not_neg_one, ""), "");
+    }
+    try guard(c, n, ok, "divrem_overflow", &.{ try source(c, n), try descriptor(c, qt) }, &.{ lhs, rhs });
+}
+
+pub fn shift(c: anytype, n: N, lhs: B.Value, rhs: B.Value, converted_rhs: B.Value, lhs_qt: QualType, rhs_qt: QualType, is_left: bool) Error!void {
+    const lhs_ty = lhs.typeOfWip(c.w);
+    const last_bit = lhs_ty.scalarBits(c.b) - 1;
+    const exponent_ok = try c.w.icmp(.ule, rhs, try c.b.intValue(rhs.typeOfWip(c.w), last_bit), "");
+    var ok = exponent_ok;
+    if (is_left and lhs_qt.signedness(c.tree.comp) == .signed) {
+        // Avoid an invalid LLVM shift even while testing an invalid C exponent.
+        const bounded = try c.w.select(.normal, exponent_ok, converted_rhs, try c.b.intValue(lhs_ty, 0), "");
+        const high = try c.w.bin(.sub, try c.b.intValue(lhs_ty, last_bit), bounded, "");
+        const lost = try c.w.bin(.lshr, lhs, high, "");
+        ok = try c.w.bin(.@"and", exponent_ok, try c.w.icmp(.eq, lost, try c.b.intValue(lhs_ty, 0), ""), "");
+    }
+    try guard(c, n, ok, "shift_out_of_bounds", &.{ try source(c, n), try descriptor(c, lhs_qt), try descriptor(c, rhs_qt) }, &.{ lhs, rhs });
+}
+
+pub fn booleanLoad(c: anytype, n: N, byte: B.Value, qt: QualType) Error!B.Value {
+    const ok = try c.w.icmp(.ule, byte, try c.b.intValue(.i8, 1), "");
+    try guard(c, n, ok, "load_invalid_value", &.{ try source(c, n), try descriptor(c, qt) }, &.{byte});
+    return c.w.cast(.trunc, byte, .i1, "");
+}
+
 pub fn bounds(c: anytype, n: N, array_qt: QualType, index_qt: QualType, index: B.Value, one_past: bool) Error!void {
     const arr = array_qt.get(c.tree.comp, .array) orelse return;
     const len = switch (arr.len) {
@@ -152,7 +188,9 @@ pub fn bounds(c: anytype, n: N, array_qt: QualType, index_qt: QualType, index: B
     try guard(c, n, ok, "out_of_bounds", &.{ try source(c, n), try descriptor(c, array_qt), try descriptor(c, index_qt) }, &.{index});
 }
 
-pub fn pointerAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, is_store: bool) Error!void {
+pub const AccessKind = enum(u8) { load = 0, store = 1, member_access = 3 };
+
+pub fn pointerAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, kind: AccessKind) Error!void {
     const word = try intptr(c);
     const addr = try c.w.cast(.ptrtoint, ptr, word, "");
     const zero = try c.b.intValue(word, 0);
@@ -163,23 +201,25 @@ pub fn pointerAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, is_store: boo
         ok = try c.w.bin(.@"and", ok, try c.w.icmp(.eq, low, zero, ""), "");
     }
     try guard(c, n, ok, "type_mismatch_v1", &.{
-        try source(c, n), try descriptor(c, qt), try c.b.intConst(.i8, @ctz(alignment)), try c.b.intConst(.i8, @intFromBool(is_store)),
+        try source(c, n), try descriptor(c, qt), try c.b.intConst(.i8, @ctz(alignment)), try c.b.intConst(.i8, @backingInt(kind)),
     }, &.{addr});
 }
 
-pub fn pointerOffset(c: anytype, n: N, ptr: B.Value, idx: B.Value, size: u64, subtract: bool) Error!void {
+pub fn pointerOffset(c: anytype, n: N, ptr: B.Value, idx: B.Value, size: u64, subtract: bool, signedness: std.builtin.Signedness) Error!void {
     const word = try intptr(c);
     const zero = try c.b.intValue(word, 0);
     const stride = try c.b.intValue(word, size);
-    const factor = if (subtract) try c.w.neg(stride, "") else stride;
-    const pair = try c.w.callIntrinsic(.normal, .none, .@"smul.with.overflow", &.{word}, &.{ idx, factor }, "");
+    const displacement = if (subtract) try c.w.neg(idx, "") else idx;
+    const pair = try c.w.callIntrinsic(.normal, .none, .@"smul.with.overflow", &.{word}, &.{ displacement, stride }, "");
     const offset = try c.w.extractValue(pair, &.{0}, "");
     const ok_product = try c.w.not(try c.w.extractValue(pair, &.{1}, ""), "");
     const base = try c.w.cast(.ptrtoint, ptr, word, "");
     const result = try c.w.bin(.add, base, offset, "");
     const nullness = try c.w.icmp(.eq, try c.w.icmp(.ne, base, zero, ""), try c.w.icmp(.ne, result, zero, ""), "");
-    const positive = try c.w.icmp(.sge, offset, zero, "");
-    const ordered = try c.w.select(.normal, positive, try c.w.icmp(.uge, result, base, ""), try c.w.icmp(.ult, result, base, ""), "");
+    const ordered = if (signedness == .unsigned)
+        try c.w.icmp(if (subtract) .ule else .uge, result, base, "")
+    else
+        try c.w.select(.normal, try c.w.icmp(.sge, offset, zero, ""), try c.w.icmp(.uge, result, base, ""), try c.w.icmp(.ult, result, base, ""), "");
     const ok = try c.w.bin(.@"and", nullness, try c.w.bin(.@"and", ok_product, ordered, ""), "");
     try guard(c, n, ok, "pointer_overflow", &.{try source(c, n)}, &.{ base, result });
 }

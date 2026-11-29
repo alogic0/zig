@@ -21,12 +21,22 @@ const Error = @import("Compilation.zig").Error;
 const QualType = @import("TypeStore.zig").QualType;
 const Interner = @import("../backend.zig").Interner;
 const Sanitize = @import("llvm_sanitize.zig");
+const Debug = @import("llvm_debug.zig");
+
+fn signedness(qt: QualType, comp: *const @import("Compilation.zig")) std.builtin.Signedness {
+    // Lower enum values according to the integer type chosen by the target.
+    const repr = if (qt.get(comp, .@"enum")) |e| e.tag orelse qt else qt;
+    return repr.signedness(comp);
+}
 
 pub fn address(c: anytype, n: N) Error!B.Value {
     return addressMode(c, n, false);
 }
 
 fn addressMode(c: anytype, n: N, allow_one_past: bool) Error!B.Value {
+    const previous_location = c.w.debug_location;
+    defer c.w.debug_location = previous_location;
+    if (c.options.debug_lines) try Debug.location(c, n);
     switch (n.get(c.tree)) {
         .decl_ref_expr => |ref| return c.lookup(ref.decl),
         .paren_expr => |un| return addressMode(c, un.operand, allow_one_past),
@@ -72,32 +82,54 @@ fn volatileAccess(qt: QualType, c: anytype) B.MemoryAccessKind {
     }
 }
 
+fn lvalueOrigin(c: anytype, n: N) N {
+    var base = n;
+    while (true) switch (base.get(c.tree)) {
+        .paren_expr, .compound_assign_dummy_expr => |un| base = un.operand,
+        else => return base,
+    };
+}
+
+fn lvalueType(c: anytype, origin: N) QualType {
+    // Aro stores an unqualified type on a *p expression. Accessing its
+    // storage must still honor the pointed-to qualifiers, including volatile.
+    return switch (origin.get(c.tree)) {
+        .deref_expr => |un| un.operand.qt(c.tree).childType(c.tree.comp),
+        else => origin.qt(c.tree),
+    };
+}
+
 fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
-    const qt = n.qt(c.tree);
+    const origin = lvalueOrigin(c, n);
+    const qt = lvalueType(c, origin);
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C load", .{});
     const access = volatileAccess(qt, c);
     if (c.options.sanitize_undefined) {
-        try checkAccess(c, n, qt, ptr, access, false);
-        if (qt.is(c.tree.comp, .bool) or qt.is(c.tree.comp, .@"enum"))
-            return c.fail(n, "sanitized C bool or enum load is unsupported", .{});
+        try checkAccess(c, origin, qt, ptr, access, false);
+        if (qt.is(c.tree.comp, .bool)) {
+            const byte = try c.w.load(access, .i8, ptr, .fromByteUnits(1), "");
+            return Sanitize.booleanLoad(c, n, byte, qt);
+        }
     }
     return c.w.load(access, try c.ty(qt, n), ptr, .fromByteUnits(qt.alignof(c.tree.comp)), "");
 }
 
 fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
-    const qt = n.qt(c.tree);
+    const origin = lvalueOrigin(c, n);
+    const qt = lvalueType(c, origin);
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C store", .{});
     const access = volatileAccess(qt, c);
-    if (c.options.sanitize_undefined) try checkAccess(c, n, qt, ptr, access, true);
-    _ = try c.w.store(access, val, ptr, .fromByteUnits(qt.alignof(c.tree.comp)));
+    if (c.options.sanitize_undefined) try checkAccess(c, origin, qt, ptr, access, true);
+    // C _Bool occupies one byte in an object even though expression values
+    // use i1. Materialize the canonical 0/1 representation on each write.
+    const stored = if (qt.is(c.tree.comp, .bool)) try c.w.cast(.zext, val, .i8, "") else val;
+    _ = try c.w.store(access, stored, ptr, .fromByteUnits(qt.alignof(c.tree.comp)));
 }
 
 fn checkAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, access: B.MemoryAccessKind, is_store: bool) Error!void {
     if (access == .@"volatile") return;
-    var base = n;
-    while (base.get(c.tree) == .paren_expr) base = base.get(c.tree).paren_expr.operand;
-    switch (base.get(c.tree)) {
-        .array_access_expr, .deref_expr => try Sanitize.pointerAccess(c, base, qt, ptr, is_store),
+    switch (n.get(c.tree)) {
+        .array_access_expr, .deref_expr => try Sanitize.pointerAccess(c, n, qt, ptr, if (is_store) .store else .load),
         else => {},
     }
 }
@@ -115,14 +147,14 @@ fn intCast(c: anytype, val: B.Value, dest: B.Type, sign: std.builtin.Signedness)
 
 fn ptrOffset(c: anytype, n: N, ptr: B.Value, elem: QualType, index: B.Value, idx_qt: QualType, subtract: bool) Error!B.Value {
     if (!idx_qt.isRealInt(c.tree.comp)) return c.fail(n, "non-integer pointer index", .{});
-    const idx = try intCast(c, index, try c.b.intType(c.tree.comp.target.ptrBitWidth()), idx_qt.signedness(c.tree.comp));
+    const idx = try intCast(c, index, try c.b.intType(c.tree.comp.target.ptrBitWidth()), signedness(idx_qt, c.tree.comp));
     // GNU permits arithmetic on void and function pointers with byte stride.
     const byte_stride = elem.is(c.tree.comp, .void) or elem.is(c.tree.comp, .func);
     const elem_ty: B.Type = if (byte_stride) .i8 else try c.ty(elem, n);
     if (c.options.sanitize_undefined) {
         if (idx_qt.bitSizeof(c.tree.comp) > c.tree.comp.target.ptrBitWidth())
             return c.fail(n, "unsupported sanitized wide pointer index", .{});
-        try Sanitize.pointerOffset(c, n, ptr, idx, if (byte_stride) 1 else elem.sizeof(c.tree.comp), subtract);
+        try Sanitize.pointerOffset(c, n, ptr, idx, if (byte_stride) 1 else elem.sizeof(c.tree.comp), subtract, signedness(idx_qt, c.tree.comp));
     }
     const offset = if (subtract) try c.w.neg(idx, "") else idx;
     return c.w.gep(.normal, elem_ty, ptr, &.{offset}, "");
@@ -232,7 +264,7 @@ fn arith(c: anytype, n: N, bin: Tree.Node.Binary) Error!B.Value {
     }
     const is_ptr = lhs_ty.isPointer(c.b);
     if (!is_ptr and !lhs_ty.isInteger(c.b)) return c.fail(n, "unsupported operands in '{s}'", .{@tagName(tag)});
-    const signed = !is_ptr and lhs_qt.signedness(comp) == .signed;
+    const signed = !is_ptr and signedness(lhs_qt, comp) == .signed;
     const cmp: B.IntegerCondition = switch (tag) {
         .equal_expr => .eq,
         .not_equal_expr => .ne,
@@ -255,11 +287,13 @@ fn arith(c: anytype, n: N, bin: Tree.Node.Binary) Error!B.Value {
                 .bit_xor_expr => .xor,
                 else => unreachable,
             };
+            const original_rhs = rhs;
             if (tag == .shl_expr or tag == .shr_expr)
-                rhs = try intCast(c, rhs, lhs_ty, rhs_qt.signedness(comp));
+                rhs = try intCast(c, rhs, lhs_ty, signedness(rhs_qt, comp));
             if (c.options.sanitize_undefined) switch (op) {
                 .add, .sub, .mul => if (signed) return Sanitize.arithmetic(c, n, op, lhs, rhs, bin.qt),
-                .sdiv, .udiv, .srem, .urem, .ashr, .lshr, .shl => return c.fail(n, "unsupported sanitized C arithmetic '{s}'", .{@tagName(tag)}),
+                .sdiv, .udiv, .srem, .urem => try Sanitize.division(c, n, lhs, rhs, lhs_qt),
+                .ashr, .lshr, .shl => try Sanitize.shift(c, n, lhs, original_rhs, rhs, lhs_qt, rhs_qt, op == .shl),
                 else => {},
             };
             return c.w.bin(op, lhs, rhs, "");
@@ -318,7 +352,7 @@ fn increment(c: anytype, n: N, un: Tree.Node.Unary, decrement: bool, post: bool)
         const one = try c.b.intValue(ty, 1);
         // A narrower integer promotes to int before the operation, so a
         // narrowing conversion after ++ is not signed arithmetic overflow.
-        if (c.options.sanitize_undefined and un.qt.signedness(c.tree.comp) == .signed and
+        if (c.options.sanitize_undefined and signedness(un.qt, c.tree.comp) == .signed and
             un.qt.bitSizeof(c.tree.comp) >= QualType.int.bitSizeof(c.tree.comp))
             break :result try Sanitize.arithmetic(c, n, op, old, one, un.qt);
         break :result try c.w.bin(op, old, one, "");
@@ -328,6 +362,9 @@ fn increment(c: anytype, n: N, un: Tree.Node.Unary, decrement: bool, post: bool)
 }
 
 pub fn value(c: anytype, n: N) Error!B.Value {
+    const previous_location = c.w.debug_location;
+    defer c.w.debug_location = previous_location;
+    if (c.options.debug_lines) try Debug.location(c, n);
     const node = n.get(c.tree);
     switch (node) {
         .int_literal,
@@ -369,7 +406,7 @@ pub fn value(c: anytype, n: N) Error!B.Value {
                     _ = try value(c, operand);
                     return c.b.nullValue(try c.ty(cast.qt, n));
                 },
-                .int_cast, .bool_to_int => return intCast(c, try value(c, operand), try c.ty(cast.qt, n), source.signedness(c.tree.comp)),
+                .int_cast, .bool_to_int => return intCast(c, try value(c, operand), try c.ty(cast.qt, n), signedness(source, c.tree.comp)),
                 .bool_to_pointer, .int_to_pointer => return c.w.cast(.inttoptr, try value(c, operand), try c.ty(cast.qt, n), ""),
                 .pointer_to_int => return c.w.cast(.ptrtoint, try value(c, operand), try c.ty(cast.qt, n), ""),
                 .bitcast => {
@@ -379,10 +416,10 @@ pub fn value(c: anytype, n: N) Error!B.Value {
                     return v;
                 },
                 .float_cast => return c.w.conv(.unneeded, try value(c, operand), try c.ty(cast.qt, n), ""),
-                .int_to_float, .bool_to_float => return c.w.cast(if (source.signedness(c.tree.comp) == .signed) .sitofp else .uitofp, try value(c, operand), try c.ty(cast.qt, n), ""),
+                .int_to_float, .bool_to_float => return c.w.cast(if (signedness(source, c.tree.comp) == .signed) .sitofp else .uitofp, try value(c, operand), try c.ty(cast.qt, n), ""),
                 .float_to_int => {
                     if (c.options.sanitize_undefined) return c.fail(n, "unsupported sanitized C floating-to-integer cast", .{});
-                    return c.w.cast(if (cast.qt.signedness(c.tree.comp) == .signed) .fptosi else .fptoui, try value(c, operand), try c.ty(cast.qt, n), "");
+                    return c.w.cast(if (signedness(cast.qt, c.tree.comp) == .signed) .fptosi else .fptoui, try value(c, operand), try c.ty(cast.qt, n), "");
                 },
                 else => return c.fail(n, "unsupported C cast '{s}'", .{@tagName(cast.kind)}),
             }
@@ -434,7 +471,7 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .negate_expr => |un| {
             const val = try value(c, un.operand);
             if (val.typeOfWip(c.w).isFloatingPoint()) return c.w.un(.fneg, val, "");
-            if (c.options.sanitize_undefined and un.qt.signedness(c.tree.comp) == .signed)
+            if (c.options.sanitize_undefined and signedness(un.qt, c.tree.comp) == .signed)
                 return Sanitize.negation(c, n, val, un.qt);
             return c.w.neg(val, "");
         },
