@@ -5518,12 +5518,12 @@ fn compileAroObject(
     const cpu = try std.zig.serializeCpuAlloc(arena, target.cpu);
     try argv.append(try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
     try comp.addCommonCCArgs(arena, &argv, ext, dep_path, mod, .aro);
-    if (debug_lines) try argv.append("-g");
     if (mod.sanitize_c == .full) try argv.append("-fsanitize=undefined");
     try argv.appendSlice(comp.global_cc_argv);
     try argv.appendSlice(mod.cc_argv);
     try argv.appendSlice(source.extra_flags);
     try argv.appendSlice(source.cache_exempt_flags);
+    try argv.append(if (debug_lines) "-g" else "-g0");
     try argv.appendSlice(&.{ "-o", raw_path, source.src_path });
     if (comp.verbose_cc) try dumpArgv(comp.io, argv.items);
     const result = std.process.run(arena, comp.io, .{

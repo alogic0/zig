@@ -972,6 +972,7 @@ fn buildOutputType(
     var disable_c_depfile = false;
     var c_emitter_override: ?[]const u8 = null;
     var requested_c_opt: ?[]const u8 = null;
+    var requested_c_strip: ?bool = null;
     var linker_sort_section: ?link.File.Lld.Elf.SortSection = null;
     var linker_gc_sections: ?bool = null;
     var linker_compress_debug_sections: ?std.zig.CompressDebugSections = null;
@@ -2365,8 +2366,13 @@ fn buildOutputType(
                         }
                     },
                     .debug => {
-                        mod_opts.strip = mem.eql(u8, it.only_arg, "g0");
-                        if (mem.eql(u8, it.only_arg, "g") or mod_opts.strip.?) {
+                        requested_c_strip = mem.eql(u8, it.only_arg, "g0");
+                        if (requested_c_strip.?) {
+                            try cc_argv.appendSlice(arena, it.other_args);
+                            continue;
+                        }
+                        mod_opts.strip = false;
+                        if (mem.eql(u8, it.only_arg, "g")) {
                             // We handled with strip = false above.
                         } else if (mem.eql(u8, it.only_arg, "g1") or
                             mem.eql(u8, it.only_arg, "gline-tables-only"))
@@ -2378,10 +2384,12 @@ fn buildOutputType(
                         }
                     },
                     .gdwarf32 => {
+                        requested_c_strip = false;
                         mod_opts.strip = false;
                         create_module.opts.debug_format = .{ .dwarf = .@"32" };
                     },
                     .gdwarf64 => {
+                        requested_c_strip = false;
                         mod_opts.strip = false;
                         create_module.opts.debug_format = .{ .dwarf = .@"64" };
                     },
@@ -3085,6 +3093,10 @@ fn buildOutputType(
                 }
             }
 
+            if (requested_c_strip) |strip| {
+                if (c_emitter_override != null or create_module.opts.use_clang == false or !build_options.have_llvm)
+                    mod_opts.strip = strip;
+            }
             if (mod_opts.sanitize_c) |wsc| {
                 if (wsc != .off and mod_opts.optimize_mode == .fast) {
                     mod_opts.optimize_mode = .safe;
