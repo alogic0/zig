@@ -198,7 +198,51 @@ pub fn truth(c: anytype, n: N) Error!B.Value {
     return c.fail(n, "unsupported C condition type", .{});
 }
 
+fn fixedQueryType(qt: QualType, comp: *const @import("Compilation.zig")) bool {
+    return switch (qt.base(comp).type) {
+        .bool, .int, .bit_int, .float, .complex, .@"enum" => qt.sizeofOrNull(comp) != null,
+        .pointer => |p| p.child.is(comp, .void) or fixedQueryType(p.child, comp),
+        .array => |a| switch (a.len) {
+            .fixed, .static => fixedQueryType(a.elem, comp),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Only omit a condition when its computation is a side-effect-free integer
+/// constant expression. A fixed sizeof operand is unevaluated; a VLA bound
+/// can execute code. Leave all other condition and control-flow lowering intact.
+fn constantCondition(tree: *const Tree, n: N) bool {
+    return switch (n.get(tree)) {
+        .int_literal, .char_literal, .bool_literal, .enumeration_ref => true,
+        .sizeof_expr, .alignof_expr => |t| fixedQueryType(t.operand_qt, tree.comp),
+        .paren_expr, .plus_expr, .negate_expr, .bit_not_expr, .bool_not_expr => |u| constantCondition(tree, u.operand),
+        .cast => |cast| switch (cast.kind) {
+            .no_op, .int_cast, .int_to_bool, .bool_to_int => constantCondition(tree, cast.operand),
+            else => false,
+        },
+        .equal_expr,
+        .not_equal_expr,
+        .less_than_expr,
+        .less_than_equal_expr,
+        .greater_than_expr,
+        .greater_than_equal_expr,
+        .bool_or_expr,
+        .bool_and_expr,
+        .bit_and_expr,
+        .bit_or_expr,
+        .bit_xor_expr,
+        => |b| constantCondition(tree, b.lhs) and constantCondition(tree, b.rhs),
+        else => false,
+    };
+}
+
 fn conditional(c: anytype, n: N, cond: N, yes_expr: ?N, no_expr: ?N) Error!B.Value {
+    if (yes_expr != null and no_expr != null and constantCondition(c.tree, cond)) {
+        if (c.tree.value_map.get(cond)) |v| if (v.is(.int, c.tree.comp))
+            return value(c, if (v.toBool(c.tree.comp)) yes_expr.? else no_expr.?);
+    }
     const expr_qt = n.qt(c.tree);
     const ty = if (Abi.storedAggregate(expr_qt, c.tree.comp)) try c.b.ptrType(.default) else try c.ty(expr_qt, n);
     const yes = try c.w.block(0, "cond.true");

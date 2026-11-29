@@ -8343,6 +8343,7 @@ fn binaryExpr(p: *Parser, min_prec: Token.Precedence, eval: bool) Error!?Result 
                 try lhs.lvalConversion(p);
                 const cond_known = lhs.val.opt_ref != .none;
                 const cond_true = cond_known and lhs.val.toBool(p.comp);
+                try lhs.putValue(p);
 
                 if (!lhs.qt.isInvalid() and lhs.qt.scalarKind(p.comp) == .none) {
                     try p.err(operator, .cond_expr_type, .{lhs.qt});

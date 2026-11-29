@@ -496,3 +496,19 @@ test "C complex keeps both components across conversions, volatile accesses and 
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir.written(), "fadd double"));
 }
+
+test "fixed C type queries select a conditional arm without losing evaluated effects" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(
+        \\extern long double wide(long double);
+        \\extern int effect(void);
+        \\int choose(double x) { return sizeof x == sizeof(double) ? effect() : (int)wide(x); }
+        \\int dynamic(int x) { return (effect(), x) ? 10 : 20; }
+    , &diagnostics.writer, &ir.writer, .{ .strict_fp = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expect(std.mem.find(u8, ir.written(), "@wide") == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir.written(), "call i32 @effect("));
+}
