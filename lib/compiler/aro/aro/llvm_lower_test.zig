@@ -235,7 +235,7 @@ test "C header emission diagnoses a required unsupported internal inline definit
         var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer diagnostics.deinit();
         const source = try std.mem.concat(std.testing.allocator, u8, &.{
-            "static inline int body(void) { __asm__ __volatile__(\"pause\"); return 7; }\n", use,
+            "static inline int body(void) { __asm__ __volatile__(\"bswap %eax\"); return 7; }\n", use,
         });
         defer std.testing.allocator.free(source);
         try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
@@ -243,6 +243,7 @@ test "C header emission diagnoses a required unsupported internal inline definit
         try std.testing.expectEqualStrings("", ir.written());
     }
 }
+
 test "C object lowering preserves GNU syscall registers and barrier memory effects" {
     if (@import("builtin").target.cpu.arch != .x86_64 or @import("builtin").target.os.tag != .linux)
         return error.SkipZigTest;
