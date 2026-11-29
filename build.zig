@@ -250,6 +250,8 @@ pub fn build(b: *std.Build) !void {
     }
     const c_frontend = b.option(bool, "zllvm-c-frontend", "Install the SDK's direct Aro to LLVM IR frontend") orelse false;
     if (c_provider != null or c_frontend) {
+        // The SDK driver hashes helpers with this tree's SHA-256 implementation.
+        exe.zig_lib_dir = b.path("lib");
         const frontend = b.addExecutable(.{
             .name = "aro-llvm",
             .zig_lib_dir = b.path("lib"),
