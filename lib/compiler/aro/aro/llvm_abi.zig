@@ -390,8 +390,8 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, original: Func) Error!B.Valu
             // The parser performs default promotions. These are the promoted
             // scalar classes qualified for calls with no visible prototype.
             const actual = arg.qt(c.tree);
-            if (!(actual.isRealInt(comp) and actual.bitSizeof(comp) >= 32 and actual.bitSizeof(comp) <= 64) and
-                !actual.isPointer(comp) and actual.get(comp, .float) != .double)
+            const promoted_int = actual.isRealInt(comp) and actual.bitSizeof(comp) >= 32 and actual.bitSizeof(comp) <= 64;
+            if (storedAggregate(qt, comp) or (!promoted_int and !actual.isPointer(comp) and actual.get(comp, .float) != .double))
                 return c.fail(arg, "unsupported promoted argument in a non-prototype C call", .{});
         }
         const fixed_shape = try shape(c, qt, arg, &regs);
