@@ -69,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
         return checkGnuLink(c);
     if (args.len == 7 and std.mem.eql(u8, args[5], "optimized"))
         return checkOptimized(c, args[2], args[3]);
+    if (args.len == 7 and std.mem.eql(u8, args[5], "abi"))
+        return checkSysVAbi(c, args[3], args[6]);
     if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
@@ -241,6 +243,40 @@ fn checkOptimized(c: Case, month: []const u8, clang: []const u8) !void {
     const rounding = try c.cc("strict-rounding", &.{ "-O3", "-frounding-math", "round.c", "-o", "round.o" }, false);
     try c.contains(rounding.stderr, "floating-point environment");
     _ = try c.cc("unsupported-level", &.{ "-O4", "policy.c", "-o", "unsupported.o" }, false);
+}
+
+fn checkSysVAbi(c: Case, clang: []const u8, mode: []const u8) !void {
+    inline for (.{ "abi-main.c", "abi-callers.c", "abi-callees.c", "abi-sysv.h" }) |name|
+        try c.write(name, @embedFile("abi/" ++ name));
+    const plain = std.mem.eql(u8, mode, "default");
+    var flags: std.ArrayList([]const u8) = .empty;
+    try flags.append(c.arena, "-c");
+    if (plain) {
+        try flags.append(c.arena, "-DSDK_C_DEFAULT_ABI");
+    } else {
+        if (!std.mem.eql(u8, mode, "-O0") and !std.mem.eql(u8, mode, "-O3") and !std.mem.eql(u8, mode, "-Os"))
+            return error.UnrecognizedAbiMode;
+        try flags.appendSlice(c.arena, &.{ mode, "-g0", "-fno-sanitize=undefined", "-fno-stack-protector" });
+    }
+    _ = try c.run("ref-main", &.{ clang, "-c", "abi-main.c", "-o", "main.o" }, true);
+    for ([_][]const u8{ "callers", "callees" }) |role| {
+        const source = try c.arena.print("abi-{s}.c", .{role});
+        const object = try c.arena.print("{s}.o", .{role});
+        const peer = try c.arena.print("ref-{s}.o", .{role});
+        var ref: std.ArrayList([]const u8) = .empty;
+        try ref.append(c.arena, clang);
+        try ref.appendSlice(c.arena, flags.items);
+        try ref.appendSlice(c.arena, &.{ source, "-o", peer });
+        _ = try c.run(peer, ref.items, true);
+        _ = try c.tracedCC(role, flags.items, &.{ source, "-o", object }, true);
+    }
+    for ([_][]const u8{ "callers", "callees" }, [_][]const u8{ "ref-callees.o", "ref-callers.o" }) |role, peer| {
+        const object = try c.arena.print("{s}.o", .{role});
+        const out = try c.arena.print("check-{s}", .{role});
+        _ = try c.run(out, &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "-fsanitize=undefined", "main.o", object, peer, "-o", out }, true);
+        const native = try c.run(try c.arena.print("{s}-run", .{role}), &.{try c.arena.print("./{s}", .{out})}, true);
+        if (native.stderr.len != 0 or native.stdout.len != 0) return error.UnexpectedProgramOutput;
+    }
 }
 
 fn checkGnuLink(c: Case) !void {
