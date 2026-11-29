@@ -15,6 +15,8 @@ const Case = struct {
         try buf.writer.print("argv {f}\n{f}\n", .{ std.json.fmt(argv, .{}), res.term });
         try buf.writer.writeAll(res.stderr);
         try c.evidence.writeFile(c.io, .{ .sub_path = try c.arena.print("{s}.log", .{name}), .data = buf.written() });
+        if (res.stdout.len != 0)
+            try c.evidence.writeFile(c.io, .{ .sub_path = try c.arena.print("{s}.stdout", .{name}), .data = res.stdout });
         if (res.term.success() != success) {
             std.debug.print("{s}: {f}\n{s}\n", .{ name, res.term, res.stderr });
             return error.UnexpectedExit;
