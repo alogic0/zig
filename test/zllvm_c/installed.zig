@@ -173,7 +173,7 @@ fn checkDefaults(c: Case, month: []const u8, clang: []const u8, reference: []con
     const ref_root = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(reference).?).?).?;
     try c.env.put("ZIG_LIB_DIR", try std.fs.path.join(c.arena, &.{ ref_root, "source", "lib" }));
     _ = try c.run("default-reference", &.{ reference, "cc", "-c", month, "-o", "reference.o" }, true);
-    c.env.remove("ZIG_LIB_DIR");
+    _ = c.env.swapRemove("ZIG_LIB_DIR");
     _ = try c.tracedCC("default-candidate", &.{"-c"}, &.{month}, true);
     _ = try c.tracedCC("explicit-O0", &.{ "-c", "-O0", "-g" }, &.{ month, "-o", "explicit.o" }, true);
     for ([_][]const u8{ "reference.o", "__month_to_secs.o", "explicit.o" }) |obj| {
