@@ -8,7 +8,7 @@ const Asm = @import("llvm_asm.zig");
 const N = Tree.Node.Index;
 const Error = @import("Compilation.zig").Error;
 
-pub const Operation = enum { compare_exchange, exchange, fetch_add };
+pub const Operation = enum { compare_exchange, exchange, fetch_add, bit_and, bit_or, increment32, decrement32 };
 
 pub fn parse(template: []const u8) ?Operation {
     const space = " \t\r\n";
@@ -27,13 +27,24 @@ pub fn parse(template: []const u8) ?Operation {
         .fetch_add
     else if (!locked and std.mem.eql(u8, mnemonic, "xchg"))
         .exchange
+    else if (locked and std.mem.eql(u8, mnemonic, "and"))
+        .bit_and
+    else if (locked and std.mem.eql(u8, mnemonic, "or"))
+        .bit_or
+    else if (locked and std.mem.eql(u8, mnemonic, "incl"))
+        .increment32
+    else if (locked and std.mem.eql(u8, mnemonic, "decl"))
+        .decrement32
     else
         return null;
     var operands = std.mem.splitScalar(u8, insn[split..], ',');
     const first = std.mem.trim(u8, operands.next().?, space);
+    if (op == .increment32 or op == .decrement32)
+        return if (std.mem.eql(u8, first, "%0") and operands.next() == null) op else null;
     const second = std.mem.trim(u8, operands.next() orelse return null, space);
-    if (!std.mem.eql(u8, first, if (op == .compare_exchange) "%3" else "%0") or
-        !std.mem.eql(u8, second, "%1") or operands.next() != null) return null;
+    const logical = op == .bit_and or op == .bit_or;
+    const src = if (logical) "%1" else if (op == .compare_exchange) "%3" else "%0";
+    if (!std.mem.eql(u8, first, src) or !std.mem.eql(u8, second, if (logical) "%0" else "%1") or operands.next() != null) return null;
     return op;
 }
 
@@ -74,9 +85,14 @@ pub fn lower(c: anytype, n: N, asm_node: Tree.Node.AsmStmt, op: Operation) Error
         if (flag.*) return c.fail(clobber, "duplicate atomic GNU asm clobber", .{});
         flag.* = true;
     }
+    if (!memory) return c.fail(n, "atomic GNU asm requires a memory clobber", .{});
+    switch (op) {
+        .bit_and, .bit_or, .increment32, .decrement32 => return memoryUpdate(c, n, asm_node, op),
+        else => {},
+    }
     const compare = op == .compare_exchange;
-    if (!memory or asm_node.outputs.len != 2 or asm_node.inputs.len != (if (compare) @as(usize, 2) else 1))
-        return c.fail(n, "atomic GNU asm requires a memory clobber and matching register and memory operands", .{});
+    if (asm_node.outputs.len != 2 or asm_node.inputs.len != (if (compare) @as(usize, 2) else 1))
+        return c.fail(n, "atomic GNU asm requires matching register and memory operands", .{});
     const reg = asm_node.outputs[0];
     const mem = asm_node.outputs[1];
     try requireConstraint(c, reg, if (compare) "=a" else "=r");
@@ -110,4 +126,37 @@ pub fn lower(c: anytype, n: N, asm_node: Tree.Node.AsmStmt, op: Operation) Error
     };
     try memoryClobber(c);
     try Expr.store(c, reg.expr, output, old);
+}
+
+fn memoryUpdate(c: anytype, n: N, asm_node: Tree.Node.AsmStmt, op: Operation) Error!void {
+    if (asm_node.outputs.len != 1 or asm_node.inputs.len != 1)
+        return c.fail(n, "atomic memory update requires one output and one input", .{});
+    const output = asm_node.outputs[0];
+    const input = asm_node.inputs[0];
+    const unary = op == .increment32 or op == .decrement32;
+    try requireConstraint(c, output, "=m");
+    try requireConstraint(c, input, if (unary) "m" else "r");
+    const ty = try c.ty(output.expr.qt(c.tree), output.expr);
+    if ((ty != .i32 and (unary or ty != .i64)) or try c.ty(input.expr.qt(c.tree), input.expr) != ty)
+        return c.fail(n, "unsupported x86 atomic memory update operand width", .{});
+    const bytes: u32 = if (ty == .i32) 4 else 8;
+    if (!naturallyAligned(c, output.expr, bytes)) return c.fail(output.expr, "unsupported unaligned atomic memory update", .{});
+    const ptr = try Expr.address(c, output.expr);
+    const operand = if (unary) operand: {
+        // The GNU "m" input supplies an address. Its C expression must be
+        // evaluated, but this instruction reads the memory addressed by %0.
+        const node = input.expr.get(c.tree);
+        const source = if (node == .cast and node.cast.kind == .lval_to_rval) node.cast.operand else input.expr;
+        _ = try Expr.address(c, source);
+        break :operand try c.b.intValue(.i32, 1);
+    } else try Expr.value(c, input.expr);
+    try memoryClobber(c);
+    _ = try c.w.atomicrmw(.@"volatile", switch (op) {
+        .increment32 => .add,
+        .decrement32 => .sub,
+        .bit_and => .@"and",
+        .bit_or => .@"or",
+        else => unreachable,
+    }, ptr, operand, .system, .seq_cst, .fromByteUnits(bytes), "");
+    try memoryClobber(c);
 }
