@@ -93,5 +93,46 @@ pub fn main(init: std.process.Init) !void {
     try c.write("labels.c", "int name(void) __asm__(\"label\"); int name(void){return 0;}\n");
     const label = try c.cc("asm-label", &.{ "-w", "labels.c", "-o", "labels.o" }, false);
     try c.contains(label.stderr, "asm label");
+    try checkCache(c, args[3]);
     std.debug.print("Installed stripped C object route passed\n", .{});
+}
+
+fn checkCache(c: Case, clang: []const u8) !void {
+    try c.write("inc2.h", "#define OFFSET 4\n");
+    try c.write("inc1.h", "#include \"inc2.h\"\n");
+    try c.write("uses.c", "#include \"inc1.h\"\nint answer(void){return OFFSET + EXTRA;}\n");
+    const uses = [_][]const u8{ "-DEXTRA=1", "uses.c", "-o", "uses.o" };
+    _ = try c.cc("header-first", &uses, true);
+    try c.write("inc2.h", "#define OFFSET 8\n");
+    _ = try c.cc("header-edit", &uses, true);
+    try checkAnswer(c, clang, "header", 9);
+    _ = try c.cc("macro-edit", &.{ "-DEXTRA=6", "uses.c", "-o", "uses.o" }, true);
+    try checkAnswer(c, clang, "macro", 14);
+
+    const cwd = Io.Dir.cwd();
+    const emitter = try std.fs.path.join(c.arena, &.{ std.fs.path.dirname(c.zig).?, "z_llvm" });
+    try cwd.copyFile(emitter, cwd, "override", c.io, .{});
+    const with_override = [_][]const u8{ "--zllvm-object-provider", "./override", "-DEXTRA=2", "uses.c", "-o", "uses.o" };
+    _ = try c.cc("override-original", &with_override, true);
+    const good = try c.read("uses.o");
+    try cwd.copyFile("/usr/bin/false", cwd, "override", c.io, .{});
+    _ = try c.cc("override-changed", &with_override, false);
+    if (!std.mem.eql(u8, good, try c.read("uses.o"))) return error.FailedRebuildChangedOutput;
+    try cwd.copyFile(emitter, cwd, "override", c.io, .{});
+    _ = try c.cc("override-restored", &with_override, true);
+    try checkAnswer(c, clang, "override", 10);
+
+    const race = [_][]const u8{ c.zig, "cc", "-c", "-g0", "-fno-sanitize=undefined", "-DEXTRA=13", "uses.c", "-o", "uses.o" };
+    var one = try std.process.spawn(c.io, .{ .argv = &race, .environ_map = c.env });
+    defer one.kill(c.io);
+    var two = try std.process.spawn(c.io, .{ .argv = &race, .environ_map = c.env });
+    defer two.kill(c.io);
+    if (!(try one.wait(c.io)).success() or !(try two.wait(c.io)).success()) return error.ConcurrentBuildFailed;
+    try checkAnswer(c, clang, "concurrent", 21);
+}
+
+fn checkAnswer(c: Case, clang: []const u8, prefix: []const u8, expected: u32) !void {
+    try c.write("answer.c", try c.arena.print("int answer(void); int main(void){{return answer()!={d};}}\n", .{expected}));
+    _ = try c.run(try c.arena.print("{s}-link", .{prefix}), &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "answer.c", "uses.o", "-o", "answer" }, true);
+    _ = try c.run(try c.arena.print("{s}-exec", .{prefix}), &.{"./answer"}, true);
 }
