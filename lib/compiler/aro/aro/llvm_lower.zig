@@ -205,6 +205,7 @@ const Context = struct {
             .float => |f| switch (f.bits(c.tree.comp)) {
                 32 => .float,
                 64 => .double,
+                80 => .x86_fp80,
                 else => c.fail(n, "unsupported C floating-point type", .{}),
             },
             .@"enum" => |e| c.ty(e.tag orelse return c.fail(n, "incomplete enum", .{}), n),

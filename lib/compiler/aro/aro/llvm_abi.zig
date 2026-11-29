@@ -97,6 +97,10 @@ fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!v
 fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
     const comp = c.tree.comp;
     if (qt.getRecord(comp) == null) {
+        if (qt.get(comp, .float)) |f| {
+            if (f.bits(comp) == 80)
+                return c.fail(n, "unsupported x87 long double at a C call boundary", .{});
+        }
         if (regs) |r| {
             if (qt.is(comp, .float)) {
                 r.sse = @min(r.sse + 1, 8);

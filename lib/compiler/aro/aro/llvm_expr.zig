@@ -209,17 +209,13 @@ fn literal(c: anytype, n: N) Error!B.Value {
         var space: Interner.Tag.Int.BigIntSpace = undefined;
         return c.b.bigIntValue(ty, key.toBigInt(&space));
     }
-    if (ty == .float or ty == .double) {
-        // The Aro interner shares its canonical zero/one across scalar types.
-        if (val.toInt(u1, c.tree.comp)) |small| {
-            return if (ty == .float) c.b.floatValue(@floatFromInt(small)) else c.b.doubleValue(@floatFromInt(small));
-        }
-        if (key == .float) switch (key.float) {
-            .f32 => |x| if (ty == .float) return c.b.floatValue(x),
-            .f64 => |x| if (ty == .double) return c.b.doubleValue(x),
-            else => {},
-        };
-    }
+    // Aro also interns exact floating zero and one as integer constants.
+    if (key == .float or key == .int) switch (ty) {
+        .float => return c.b.floatValue(val.toFloat(f32, c.tree.comp)),
+        .double => return c.b.doubleValue(val.toFloat(f64, c.tree.comp)),
+        .x86_fp80 => return c.b.x86_fp80Value(val.toFloat(f80, c.tree.comp)),
+        else => {},
+    };
     return c.fail(n, "unsupported C literal representation", .{});
 }
 

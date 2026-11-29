@@ -264,8 +264,12 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
                 return c.fail(n, "C initializer exceeds its integer representation", .{});
             return c.b.bigIntConst(ty, integer);
         }
-        if (ty == .float and v.is(.float, comp)) return c.b.floatConst(v.toFloat(f32, comp));
-        if (ty == .double and v.is(.float, comp)) return c.b.doubleConst(v.toFloat(f64, comp));
+        if (v.is(.float, comp) or v.is(.int, comp)) switch (ty) {
+            .float => return c.b.floatConst(v.toFloat(f32, comp)),
+            .double => return c.b.doubleConst(v.toFloat(f64, comp)),
+            .x86_fp80 => return c.b.x86_fp80Const(v.toFloat(f80, comp)),
+            else => {},
+        };
     }
     // Aro deliberately omits null pointer values from its constant map.
     if (ty.isPointer(c.b) and ((node == .cast and node.cast.kind == .null_to_pointer) or node == .nullptr_literal))

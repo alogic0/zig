@@ -422,3 +422,37 @@ test "C SysV union initializers and overlapping integer and SSE members" {
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
     }
 }
+
+test "C x87 object layout uses target storage bytes for long double arrays and records" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\_Static_assert(sizeof(long double[2]) == 32, "array stride");
+        \\_Static_assert(_Alignof(long double) == 16, "object alignment");
+        \\struct Record { long double value; char tail; };
+        \\_Static_assert(__builtin_offsetof(struct Record, tail) == 16, "member offset");
+        \\long double table[2] = {0.0L, 1.5L};
+        \\long stride(void) { return sizeof(table[1]); }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expect(std.mem.find(u8, ir.written(), "[2 x x86_fp80]") != null);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "ret i64 16") != null);
+}
+
+test "C x87 call boundary diagnoses unsupported long double register convention" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try std.testing.expectError(error.FatalError, emit(
+        \\long double cross(long double v) { return v; }
+    , &diagnostics.writer, &ir.writer));
+    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "unsupported x87 long double") != null);
+    try std.testing.expectEqualStrings("", ir.written());
+}
