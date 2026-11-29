@@ -244,6 +244,26 @@ pub fn build(b: *std.Build) !void {
 
     test_step.dependOn(&exe.step);
 
+    if (b.option(bool, "zllvm-c-frontend", "Install the SDK's direct Aro to LLVM IR frontend") orelse false) {
+        const frontend = b.addExecutable(.{
+            .name = "aro-llvm",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("lib/compiler/aro-llvm.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = strip,
+            }),
+        });
+        frontend.use_llvm = use_llvm;
+        const frontend_options = b.addOptions();
+        frontend_options.addOption(bool, "enable_tracy", false);
+        frontend.root_module.addOptions("build_options", frontend_options);
+        const install_frontend = b.addInstallArtifact(frontend, .{
+            .dest_dir = if (flat) .{ .override = .prefix } else .default,
+        });
+        b.getInstallStep().dependOn(&install_frontend.step);
+    }
+
     const exe_options = b.addOptions();
     exe.root_module.addOptions("build_options", exe_options);
 

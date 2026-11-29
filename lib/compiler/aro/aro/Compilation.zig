@@ -149,6 +149,8 @@ embed_dirs: std.ArrayList([]const u8) = .empty,
 
 environment: Environment = .{},
 target: Target = .default,
+/// Direct object emission requires ABI-affecting declarations to be preserved.
+strict_object_attributes: bool = false,
 darwin_target_variant: ?Target = null,
 cmodel: std.builtin.CodeModel = .default,
 

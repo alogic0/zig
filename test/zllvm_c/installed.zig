@@ -1,0 +1,97 @@
+//! Run in a fresh managed work directory. Arguments are absolute paths to
+//! the installed zig, musl month source, reference clang, and evidence dir.
+const std = @import("std");
+const Io = std.Io;
+const Case = struct {
+    io: Io,
+    arena: std.mem.Allocator,
+    env: *std.process.Environ.Map,
+    zig: []const u8,
+    evidence: Io.Dir,
+
+    fn run(c: Case, name: []const u8, argv: []const []const u8, success: bool) !std.process.RunResult {
+        const res = try std.process.run(c.arena, c.io, .{ .argv = argv, .environ_map = c.env });
+        var buf: Io.Writer.Allocating = .init(c.arena);
+        try buf.writer.print("argv {f}\n{f}\n", .{ std.json.fmt(argv, .{}), res.term });
+        try buf.writer.writeAll(res.stderr);
+        try c.evidence.writeFile(c.io, .{ .sub_path = try c.arena.print("{s}.log", .{name}), .data = buf.written() });
+        if (res.term.success() != success) {
+            std.debug.print("{s}: {f}\n{s}\n", .{ name, res.term, res.stderr });
+            return error.UnexpectedExit;
+        }
+        return res;
+    }
+
+    fn cc(c: Case, name: []const u8, flags: []const []const u8, success: bool) !std.process.RunResult {
+        const trace = try c.evidence.realPathFileAlloc(c.io, ".", c.arena);
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(c.arena, &.{ "/usr/bin/strace", "-f", "-e", "trace=execve", "-s", "2048", "-o", try c.arena.print("{s}/{s}.execve", .{ trace, name }), c.zig, "cc", "-c", "-g0", "-fno-sanitize=undefined" });
+        try argv.appendSlice(c.arena, flags);
+        return c.run(name, argv.items, success);
+    }
+
+    fn contains(c: Case, bytes: []const u8, needle: []const u8) !void {
+        _ = c;
+        if (std.mem.find(u8, bytes, needle) == null) {
+            std.debug.print("missing {s} in\n{s}\n", .{ needle, bytes });
+            return error.MissingEvidence;
+        }
+    }
+
+    fn write(c: Case, path: []const u8, data: []const u8) !void {
+        try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = path, .data = data });
+    }
+
+    fn read(c: Case, path: []const u8) ![]const u8 {
+        return Io.Dir.cwd().readFileAlloc(c.io, path, c.arena, .limited(16 * 1024 * 1024));
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len != 5) return error.ExpectedDriverSourceClangEvidence;
+    var evidence = try Io.Dir.openDirAbsolute(init.io, args[4], .{});
+    defer evidence.close(init.io);
+    const c: Case = .{ .io = init.io, .arena = a, .env = init.environ_map, .zig = args[1], .evidence = evidence };
+    // Only absolute tools remain accessible during the real SDK invocations.
+    try c.env.put("PATH", "/no-host-compiler-on-path");
+    const month_args = [_][]const u8{ args[2], "-o", "month.o" };
+    _ = try c.cc("month", &month_args, true);
+    const elf = try c.run("month-elf", &.{ "/usr/bin/readelf", "-hsW", "month.o" }, true);
+    try c.contains(elf.stdout, "REL (Relocatable file)");
+    try c.contains(elf.stdout, "Advanced Micro Devices X86-64");
+    try c.contains(elf.stdout, " __month_to_secs");
+    try c.write("caller.c", "int __month_to_secs(int,int);\nint main(void){return __month_to_secs(0,0)!=0 || __month_to_secs(2,1)!=5184000 || __month_to_secs(11,0)!=28857600;}\n");
+    _ = try c.run("reference-caller", &.{ args[3], "-c", "caller.c", "-o", "caller.o" }, true);
+    _ = try c.run("link-caller", &.{ args[3], "--ld-path=/usr/bin/ld", "-no-pie", "caller.o", "month.o", "-o", "caller" }, true);
+    _ = try c.run("run-caller", &.{"./caller"}, true);
+    _ = try c.cc("month-warm", &month_args, true);
+    const warm = try evidence.readFileAlloc(c.io, "month-warm.execve", a, .limited(65536));
+    if (std.mem.find(u8, warm, "/aro-llvm\"") != null or std.mem.find(u8, warm, "/z_llvm\"") != null) return error.WarmCacheMiss;
+    const cold = try evidence.readFileAlloc(c.io, "month.execve", a, .limited(65536));
+    try c.contains(cold, "/aro-llvm\"");
+    try c.contains(cold, "/z_llvm\"");
+    try c.contains(cold, "--passes=verify");
+    const expected = try c.read("month.o");
+    _ = try c.cc("provider-failure", &.{ "--zllvm-object-provider", "/usr/bin/false", args[2], "-o", "month.o" }, false);
+    if (!std.mem.eql(u8, expected, try c.read("month.o"))) return error.PreexistingObjectChanged;
+    try c.write("exports.c", "int spare(int i){return i+3;} __attribute__((visibility(\"hidden\"))) int secret(int x){return x;} extern int ext(int); int calls(int x){return ext(x);}\n");
+    _ = try c.cc("exports", &.{ "-target", "x86_64-linux-gnu", "exports.c", "-o", "exports.o" }, true);
+    const syms = try c.run("exports-elf", &.{ "/usr/bin/readelf", "-srW", "exports.o" }, true);
+    for ([_][]const u8{ " spare", " secret", " calls", " ext", "HIDDEN", "R_X86_64_" }) |s| try c.contains(syms.stdout, s);
+    try c.write("values.c", "int retained_data = 42;\n");
+    _ = try c.cc("data", &.{ "values.c", "-o", "values.o" }, true);
+    const data = try c.run("data-elf", &.{ "/usr/bin/readelf", "-sW", "values.o" }, true);
+    try c.contains(data.stdout, " retained_data");
+    try c.write("mixed.c", "int good(int x){return x+1;}\nint bad(void){__asm__ volatile (\"nop\");return 4;}\n");
+    const bad = try c.cc("mixed", &.{ "mixed.c", "-o", "mixed.o" }, false);
+    try c.contains(bad.stderr, "mixed.c:2:");
+    if (Io.Dir.cwd().access(c.io, "mixed.o", .{})) |_| return error.PartialObjectPublished else |e| if (e != error.FileNotFound) return e;
+    try c.write("mixed.c", "int good(int x){return x+1;}\nint fixed(int x){return x-2;}\n");
+    _ = try c.cc("mixed-retry", &.{ "mixed.c", "-o", "mixed.o" }, true);
+    try c.write("labels.c", "int name(void) __asm__(\"label\"); int name(void){return 0;}\n");
+    const label = try c.cc("asm-label", &.{ "-w", "labels.c", "-o", "labels.o" }, false);
+    try c.contains(label.stderr, "asm label");
+    std.debug.print("Installed stripped C object route passed\n", .{});
+}

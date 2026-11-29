@@ -2266,14 +2266,14 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 const none = try arena.create(CacheUse.None);
                 none.* = .{ .tmp_artifact_directory = null };
                 comp.cache_use = .{ .none = none };
-                if (comp.emit_bin) |path| {
+                if (comp.emit_bin) |path| if (!comp.directCProviderOutput()) {
                     comp.bin_file = link.File.open(arena, comp, .{
                         .root_dir = .cwd(),
                         .sub_path = path,
                     }, lf_open_opts) catch |err| {
                         return diag.fail(.{ .open_output_bin = err });
                     };
-                }
+                };
             },
             .incremental => {
                 // Options that are specific to zig source files, that cannot be
@@ -2284,6 +2284,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(use_llvm);
                 hash.add(options.config.use_lib_llvm);
                 if (options.config.zllvm_provider) |provider| provider.addToCacheHash(&hash);
+                if (options.config.c_tools) |tools| tools.addToCacheHash(&hash);
                 hash.add(options.config.use_lld);
                 hash.add(options.config.use_new_linker);
                 hash.add(options.config.dll_export_fns);
@@ -3400,6 +3401,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(comp.config.use_llvm);
     man.hash.add(comp.config.use_lib_llvm);
     if (comp.config.zllvm_provider) |provider| provider.addToCacheHash(&man.hash);
+    if (comp.config.c_tools) |tools| tools.addToCacheHash(&man.hash);
     man.hash.add(comp.config.use_lld);
     man.hash.add(comp.config.use_new_linker);
     man.hash.add(comp.config.is_test);
@@ -4988,6 +4990,7 @@ pub fn obtainCObjectCacheManifest(
     // things that apply to compiling C objects. No linking stuff here!
     // Also nothing that applies only to compiling .zig code.
     cache_helpers.addModule(&man.hash, owner_mod);
+    if (comp.config.c_tools) |tools| tools.addToCacheHash(&man.hash);
     man.hash.addListOfBytes(comp.global_cc_argv);
     man.hash.add(comp.config.link_libcpp);
 
@@ -5467,15 +5470,84 @@ fn reportRetryableWin32ResourceError(
     }
 }
 
+/// A single C object is already the final product. The linker would open
+/// the user's destination before the frontend has finished checking the TU.
+fn directCProviderOutput(comp: *const Compilation) bool {
+    return comp.cache_use == .none and comp.config.c_tools != null and
+        !comp.config.have_zcu and comp.config.output_mode == .Obj and
+        comp.c_source_files.len == 1 and !link.anyObjectInputs(comp.link_inputs);
+}
+
+fn compileAroObject(
+    comp: *Compilation,
+    arena: Allocator,
+    c_object: *CObject,
+    ext: FileExt,
+    dep_path: ?[]const u8,
+    object_path: []const u8,
+) link.Error!void {
+    const tools = comp.config.c_tools.?;
+    const source = c_object.src;
+    const mod = source.owner;
+    const target = &mod.resolved_target.result;
+    if (ext != .c or target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or target.ofmt != .elf)
+        return comp.failCObj(c_object, "direct C object emission requires C source targeting x86_64-linux-gnu ELF", .{});
+    if (comp.clang_preprocessor_mode != .no or comp.emit_asm != null or comp.emit_llvm_ir != null or comp.emit_llvm_bc != null)
+        return comp.failCObj(c_object, "direct C compilation supports object output only", .{});
+    if (mod.optimize_mode != .debug or mod.sanitize_c == .trap)
+        return comp.failCObj(c_object, "direct C compilation supports -O0 with recoverable or disabled UBSan", .{});
+    const debug_lines = switch (comp.config.debug_format) {
+        .strip => false,
+        .dwarf => |format| if (format == .@"32") true else return comp.failCObj(c_object, "only DWARF32 is supported for C objects", .{}),
+        .code_view => return comp.failCObj(c_object, "unsupported C object debug format", .{}),
+    };
+    if (comp.config.lto != .none or mod.fuzz or mod.sanitize_thread or comp.config.san_cov_trace_pc_guard)
+        return comp.failCObj(c_object, "unsupported instrumentation or LTO for the direct C frontend", .{});
+    if (comp.disable_c_depfile)
+        return comp.failCObj(c_object, "caller-managed dependency output is unsupported by the direct C frontend", .{});
+
+    const raw_path = try std.fmt.allocPrint(arena, "{s}.ll", .{object_path});
+    defer Io.Dir.cwd().deleteFile(comp.io, raw_path) catch {};
+    var argv = std.array_list.Managed([]const u8).init(arena);
+    const resource = try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" });
+    try argv.appendSlice(&.{ tools.frontend.path, "-x", "c", "-target", try target.zigTriple(arena), "-isystem", resource });
+    const cpu = try std.zig.serializeCpuAlloc(arena, target.cpu);
+    try argv.append(try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
+    try comp.addCommonCCArgs(arena, &argv, ext, dep_path, mod, .aro);
+    if (debug_lines) try argv.append("-g");
+    if (mod.sanitize_c == .full) try argv.append("-fsanitize=undefined");
+    try argv.appendSlice(comp.global_cc_argv);
+    try argv.appendSlice(mod.cc_argv);
+    try argv.appendSlice(source.extra_flags);
+    try argv.appendSlice(source.cache_exempt_flags);
+    try argv.appendSlice(&.{ "-o", raw_path, source.src_path });
+    if (comp.verbose_cc) try dumpArgv(comp.io, argv.items);
+    const result = std.process.run(arena, comp.io, .{
+        .argv = argv.items,
+        .stderr_limit = .limited(32 * 1024 * 1024),
+        .stdout_limit = .limited(16 * 1024),
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return comp.failCObj(c_object, "unable to execute Aro frontend '{s}': {t}", .{ tools.frontend.path, err }),
+    };
+    if (!result.term.success()) return comp.failCObj(c_object, "Aro frontend {f}: {s}", .{ result.term, result.stderr });
+    if (result.stderr.len != 0) log.warn("{s}", .{result.stderr});
+    tools.emitter.emitC(comp, arena, raw_path, object_path, debug_lines) catch |err| switch (err) {
+        error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
+        else => |e| return e,
+    };
+}
+
 fn updateCObject(
     comp: *Compilation,
     c_object: *CObject,
     c_obj_prog_node: std.Progress.Node,
 ) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
-    if (comp.config.c_frontend == .aro) {
-        return comp.failCObj(c_object, "aro does not support compiling C objects yet", .{});
+    const aro = comp.config.c_frontend == .aro;
+    if (aro and comp.config.c_tools == null) {
+        return comp.failCObj(c_object, "no direct C object frontend configured", .{});
     }
-    if (!build_options.have_llvm) {
+    if (!aro and !build_options.have_llvm) {
         return comp.failCObj(c_object, "clang not available: compiler built without LLVM extensions", .{});
     }
     const self_exe_path = comp.self_exe_path orelse
@@ -5585,7 +5657,7 @@ fn updateCObject(
         // that we could "tail call" clang by doing an execve, and any use of
         // the caching system would actually be problematic since the user is
         // presumably doing their own caching by using dep file flags.
-        if (std.process.can_replace and direct_o and
+        if (!aro and std.process.can_replace and direct_o and
             comp.disable_c_depfile and comp.clang_passthrough_mode)
         {
             try comp.addCCArgs(arena, &argv, ext, null, c_object.src.owner);
@@ -5635,7 +5707,7 @@ fn updateCObject(
         };
         defer zig_cache_tmp_dir.close(io);
 
-        const out_diag_path = if (comp.clang_passthrough_mode or !ext.clangSupportsDiagnostics())
+        const out_diag_path = if (aro or comp.clang_passthrough_mode or !ext.clangSupportsDiagnostics())
             null
         else
             try std.fmt.allocPrint(arena, "{s}.diag", .{out_obj_path});
@@ -5644,108 +5716,111 @@ fn updateCObject(
         else
             try std.fmt.allocPrint(arena, "{s}.d", .{out_obj_path});
 
-        try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner);
-        try argv.appendSlice(c_object.src.extra_flags);
-        try argv.appendSlice(c_object.src.cache_exempt_flags);
+        defer if (out_dep_path) |path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(path)) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => log.warn("failed to delete {q}: {t}", .{ path, err }),
+        };
+        if (aro) {
+            try comp.compileAroObject(arena, c_object, ext, out_dep_path, out_obj_path);
+        } else {
+            try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner);
+            try argv.appendSlice(c_object.src.extra_flags);
+            try argv.appendSlice(c_object.src.cache_exempt_flags);
 
-        try argv.ensureUnusedCapacity(6);
-        switch (comp.clang_preprocessor_mode) {
-            .no => argv.appendSliceAssumeCapacity(&.{ "-c", "-o", out_obj_path }),
-            .yes => argv.appendSliceAssumeCapacity(&.{ "-E", "-o", out_obj_path }),
-            .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
-            .stdout => argv.appendAssumeCapacity("-E"),
-            .version => argv.appendAssumeCapacity("--version"),
-        }
-        if (out_diag_path) |diag_file_path| {
-            argv.appendSliceAssumeCapacity(&.{ "--serialize-diagnostics", diag_file_path });
-        } else if (comp.clang_passthrough_mode) {
-            if (comp.emit_asm != null) {
-                argv.appendAssumeCapacity("-S");
-            } else if (comp.emit_llvm_ir != null) {
-                argv.appendSliceAssumeCapacity(&.{ "-emit-llvm", "-S" });
-            } else if (comp.emit_llvm_bc != null) {
-                argv.appendAssumeCapacity("-emit-llvm");
+            try argv.ensureUnusedCapacity(6);
+            switch (comp.clang_preprocessor_mode) {
+                .no => argv.appendSliceAssumeCapacity(&.{ "-c", "-o", out_obj_path }),
+                .yes => argv.appendSliceAssumeCapacity(&.{ "-E", "-o", out_obj_path }),
+                .pch => argv.appendSliceAssumeCapacity(&.{ "-Xclang", "-emit-pch", "-o", out_obj_path }),
+                .stdout => argv.appendAssumeCapacity("-E"),
+                .version => argv.appendAssumeCapacity("--version"),
             }
-        }
+            if (out_diag_path) |diag_file_path| {
+                argv.appendSliceAssumeCapacity(&.{ "--serialize-diagnostics", diag_file_path });
+            } else if (comp.clang_passthrough_mode) {
+                if (comp.emit_asm != null) {
+                    argv.appendAssumeCapacity("-S");
+                } else if (comp.emit_llvm_ir != null) {
+                    argv.appendSliceAssumeCapacity(&.{ "-emit-llvm", "-S" });
+                } else if (comp.emit_llvm_bc != null) {
+                    argv.appendAssumeCapacity("-emit-llvm");
+                }
+            }
 
-        if (comp.verbose_cc) {
-            try dumpArgv(io, argv.items);
-        }
+            if (comp.verbose_cc) {
+                try dumpArgv(io, argv.items);
+            }
 
-        // Just to save disk space, we delete the files that are never needed again.
-        defer if (out_diag_path) |diag_file_path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(diag_file_path)) catch |err| switch (err) {
-            error.FileNotFound => {}, // the file wasn't created due to an error we reported
-            else => log.warn("failed to delete {q}: {t}", .{ diag_file_path, err }),
-        };
-        defer if (out_dep_path) |dep_file_path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(dep_file_path)) catch |err| switch (err) {
-            error.FileNotFound => {}, // the file wasn't created due to an error we reported
-            else => log.warn("failed to delete {q}: {t}", .{ dep_file_path, err }),
-        };
-        if (std.process.can_spawn) {
-            var diags: EvalZigLlvmProcessDiagnostics = undefined;
-            const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
-                else => |e| return e,
-                error.EvalZigLlvmFail => return comp.failCObj(
-                    c_object,
-                    "failed to evaluate zig clang '{s}': {f}",
-                    .{ argv.items[0], diags },
-                ),
+            // Just to save disk space, we delete the files that are never needed again.
+            defer if (out_diag_path) |diag_file_path| zig_cache_tmp_dir.deleteFile(io, fs.path.basename(diag_file_path)) catch |err| switch (err) {
+                error.FileNotFound => {}, // the file wasn't created due to an error we reported
+                else => log.warn("failed to delete {q}: {t}", .{ diag_file_path, err }),
             };
+            if (std.process.can_spawn) {
+                var diags: EvalZigLlvmProcessDiagnostics = undefined;
+                const result = comp.evalZigLlvmProcess(arena, &diags, argv.items) catch |err| switch (err) {
+                    else => |e| return e,
+                    error.EvalZigLlvmFail => return comp.failCObj(
+                        c_object,
+                        "failed to evaluate zig clang '{s}': {f}",
+                        .{ argv.items[0], diags },
+                    ),
+                };
 
-            if (comp.clang_passthrough_mode) {
-                switch (result.term) {
-                    .exited => |code| {
-                        if (code != 0) {
-                            std.process.exit(code);
-                        }
-                        switch (comp.clang_preprocessor_mode) {
-                            .stdout, .version => std.process.exit(0),
-                            else => {},
-                        }
-                    },
-                    else => std.process.abort(),
+                if (comp.clang_passthrough_mode) {
+                    switch (result.term) {
+                        .exited => |code| {
+                            if (code != 0) {
+                                std.process.exit(code);
+                            }
+                            switch (comp.clang_preprocessor_mode) {
+                                .stdout, .version => std.process.exit(0),
+                                else => {},
+                            }
+                        },
+                        else => std.process.abort(),
+                    }
+                } else {
+                    switch (result.term) {
+                        .exited => |code| if (code != 0) if (out_diag_path) |diag_file_path| {
+                            const bundle = CObject.Diag.Bundle.parse(gpa, io, diag_file_path) catch |err| {
+                                log.err("{}: failed to parse clang diagnostics: {s}", .{ err, result.stderr });
+                                return comp.failCObj(c_object, "clang exited with code {d}", .{code});
+                            };
+                            return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+                        } else {
+                            log.err("clang failed with stderr: {s}", .{result.stderr});
+                            return comp.failCObj(c_object, "clang exited with code {d}", .{code});
+                        },
+                        .signal => |sig| {
+                            log.err("clang failed with stderr: {s}", .{result.stderr});
+                            return comp.failCObj(c_object, "clang terminated with signal {t}", .{sig});
+                        },
+                        .stopped => |sig| {
+                            log.err("clang failed with stderr: {s}", .{result.stderr});
+                            return comp.failCObj(c_object, "clang stopped with signal {t}", .{sig});
+                        },
+                        .unknown => {
+                            log.err("clang terminated with stderr: {s}", .{result.stderr});
+                            return comp.failCObj(c_object, "clang terminated unexpectedly", .{});
+                        },
+                    }
                 }
             } else {
-                switch (result.term) {
-                    .exited => |code| if (code != 0) if (out_diag_path) |diag_file_path| {
-                        const bundle = CObject.Diag.Bundle.parse(gpa, io, diag_file_path) catch |err| {
-                            log.err("{}: failed to parse clang diagnostics: {s}", .{ err, result.stderr });
-                            return comp.failCObj(c_object, "clang exited with code {d}", .{code});
-                        };
-                        return comp.failCObjWithOwnedDiagBundle(c_object, bundle);
+                const exit_code = try clangMain(arena, argv.items);
+                if (exit_code != 0) {
+                    if (comp.clang_passthrough_mode) {
+                        std.process.exit(exit_code);
                     } else {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang exited with code {d}", .{code});
-                    },
-                    .signal => |sig| {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang terminated with signal {t}", .{sig});
-                    },
-                    .stopped => |sig| {
-                        log.err("clang failed with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang stopped with signal {t}", .{sig});
-                    },
-                    .unknown => {
-                        log.err("clang terminated with stderr: {s}", .{result.stderr});
-                        return comp.failCObj(c_object, "clang terminated unexpectedly", .{});
-                    },
+                        return comp.failCObj(c_object, "clang exited with code {d}", .{exit_code});
+                    }
                 }
+                if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
+                    .stdout, .version => std.process.exit(0),
+                    else => {},
+                };
             }
-        } else {
-            const exit_code = try clangMain(arena, argv.items);
-            if (exit_code != 0) {
-                if (comp.clang_passthrough_mode) {
-                    std.process.exit(exit_code);
-                } else {
-                    return comp.failCObj(c_object, "clang exited with code {d}", .{exit_code});
-                }
-            }
-            if (comp.clang_passthrough_mode) switch (comp.clang_preprocessor_mode) {
-                .stdout, .version => std.process.exit(0),
-                else => {},
-            };
         }
-
         if (out_dep_path) |raw_dep_file_path| {
             const dep_file_path: std.Build.Cache.Path = .{
                 .root_dir = .{
@@ -5905,17 +5980,27 @@ fn updateCObject(
 
     const o_basename = try std.fmt.allocPrint(arena, "{s}{s}", .{ o_basename_noext, o_ext });
 
+    const object_sub_path = try fs.path.join(gpa, &.{ "o", &digest, o_basename });
+    if (comp.directCProviderOutput()) {
+        errdefer gpa.free(object_sub_path);
+        if (comp.emit_bin) |destination| {
+            comp.dirs.local_cache.handle.copyFile(object_sub_path, .cwd(), destination, io, .{}) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return comp.failCObjRetryable(c_object, "unable to publish C object '{s}': {t}", .{ destination, err }),
+            };
+        }
+    }
     c_object.status = .{
         .success = .{
             .object_path = .{
                 .root_dir = comp.dirs.local_cache,
-                .sub_path = try fs.path.join(gpa, &.{ "o", &digest, o_basename }),
+                .sub_path = object_sub_path,
             },
             .lock = man.toOwnedLock(),
         },
     };
 
-    try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
+    if (!comp.directCProviderOutput()) try comp.queuePrelinkTasks(&.{.{ .load_object = c_object.status.success.object_path }});
 }
 
 fn updateWin32Resource(comp: *Compilation, win32_resource: *Win32Resource, win32_resource_prog_node: std.Progress.Node) !void {

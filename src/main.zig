@@ -970,6 +970,8 @@ fn buildOutputType(
     var linker_allow_undefined_version: bool = false;
     var linker_enable_new_dtags: ?bool = null;
     var disable_c_depfile = false;
+    var c_emitter_override: ?[]const u8 = null;
+    var requested_c_opt: ?[]const u8 = null;
     var linker_sort_section: ?link.File.Lld.Elf.SortSection = null;
     var linker_gc_sections: ?bool = null;
     var linker_compress_debug_sections: ?std.zig.CompressDebugSections = null;
@@ -2030,7 +2032,9 @@ fn buildOutputType(
                         }
                     },
                     .other => {
-                        try cc_argv.appendSlice(arena, it.other_args);
+                        if (mem.eql(u8, it.other_args[0], "--zllvm-object-provider")) {
+                            c_emitter_override = it.other_args[1];
+                        } else try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .positional => switch (file_ext orelse Compilation.classifyFileExt(mem.sliceTo(it.only_arg, 0))) {
                         .assembly, .assembly_with_cpp, .c, .cpp, .ll, .bc, .h, .hpp, .hm, .hmm, .m, .mm => {
@@ -2338,6 +2342,7 @@ fn buildOutputType(
                         try cc_argv.appendSlice(arena, it.other_args);
                     },
                     .optimize => {
+                        requested_c_opt = it.other_args[0];
                         // Alright, what release mode do they want?
                         const level = if (it.only_arg.len >= 1 and it.only_arg[0] == 'O') it.only_arg[1..] else it.only_arg;
                         if (mem.eql(u8, level, "s") or
@@ -2360,8 +2365,8 @@ fn buildOutputType(
                         }
                     },
                     .debug => {
-                        mod_opts.strip = false;
-                        if (mem.eql(u8, it.only_arg, "g")) {
+                        mod_opts.strip = mem.eql(u8, it.only_arg, "g0");
+                        if (mem.eql(u8, it.only_arg, "g") or mod_opts.strip.?) {
                             // We handled with strip = false above.
                         } else if (mem.eql(u8, it.only_arg, "g1") or
                             mem.eql(u8, it.only_arg, "gline-tables-only"))
@@ -3347,6 +3352,24 @@ fn buildOutputType(
     create_module.opts.emit_llvm_bc = emit_llvm_bc != .no;
     create_module.opts.emit_bin = emit_bin != .no;
     create_module.opts.any_c_source_files = create_module.c_source_files.items.len != 0;
+
+    if (native_os != .wasi and arg_mode != .translate_c and create_module.opts.any_c_source_files and
+        (c_emitter_override != null or create_module.opts.use_clang == false or
+            (!build_options.have_llvm and create_module.opts.use_clang != true)))
+    {
+        if (requested_c_opt) |opt| if (!mem.eql(u8, opt, "-O0"))
+            fatal("the Aro object frontend does not support {s}", .{opt});
+        const bin = fs.path.dirname(self_exe_path).?;
+        const frontend = try fs.path.join(arena, &.{ bin, "aro-llvm" });
+        const emitter = c_emitter_override orelse try fs.path.join(arena, &.{ bin, "z_llvm" });
+        create_module.opts.use_clang = false;
+        create_module.opts.c_tools = .{
+            .frontend = Compilation.Config.ZllvmProvider.init(arena, io, frontend) catch |err|
+                fatal("unable to load SDK C frontend '{s}': {t}", .{ frontend, err }),
+            .emitter = Compilation.Config.ZllvmProvider.init(arena, io, emitter) catch |err|
+                fatal("unable to load SDK C object provider '{s}': {t}", .{ emitter, err }),
+        };
+    }
 
     const main_mod = try createModule(gpa, arena, io, &create_module, 0, null, color, environ_map);
     for (create_module.modules.keys(), create_module.modules.values()) |key, cli_mod| {

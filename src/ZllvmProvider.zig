@@ -14,6 +14,23 @@ const emit_args = [_][]const u8{
     "--report-all-codegen-failures", "--target=x86_64-unknown-linux-gnu",
 };
 
+/// The installed C frontend is a distinct compiler input. An override changes
+/// only the emitter; Aro always comes from the same SDK as its driver.
+pub const CTools = struct {
+    frontend: Provider,
+    emitter: Provider,
+
+    pub fn addToCacheHash(tools: CTools, hash: *std.Build.Cache.HashHelper) void {
+        hash.addBytes("aro-llvm-c-object-v1");
+        inline for (.{ tools.frontend, tools.emitter }) |tool| {
+            hash.addBytes(tool.path);
+            hash.addBytes(&tool.sha256);
+        }
+        hash.addListOfBytes(&c_emit_args);
+        hash.addListOfBytes(&c_debug_emit_args);
+    }
+};
+
 pub fn init(arena: std.mem.Allocator, io: Io, path: []const u8) !Provider {
     const resolved = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
     const file = try Io.Dir.openFileAbsolute(io, resolved, .{});
@@ -86,10 +103,23 @@ pub fn emit(
             return diags.fail("unable to emit optimized IR '{s}': {t}", .{ path, err });
     }
 
-    var object = cwd.createFileAtomic(io, object_path, .{ .replace = true }) catch |err|
+    try provider.emitRaw(comp, arena, &emit_args, opt_path, object_path);
+}
+
+const c_emit_args = emit_args ++ [_][]const u8{"--passes=verify"};
+const c_debug_emit_args = c_emit_args ++ [_][]const u8{"--dwarf-lines"};
+
+pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, debug_lines: bool) link.Error!void {
+    try provider.emitRaw(comp, arena, if (debug_lines) &c_debug_emit_args else &c_emit_args, raw_path, object_path);
+}
+
+fn emitRaw(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, flags: []const []const u8, raw_path: []const u8, object_path: []const u8) link.Error!void {
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    var object = Io.Dir.cwd().createFileAtomic(io, object_path, .{ .replace = true }) catch |err|
         return diags.fail("unable to create z_llvm object '{s}': {t}", .{ object_path, err });
     defer object.deinit(io);
-    try run(provider, comp, arena, "object emitter", &emit_args, opt_path, object.file);
+    try run(provider, comp, arena, "object emitter", flags, raw_path, object.file);
     object.replace(io) catch |err|
         return diags.fail("unable to publish z_llvm object '{s}': {t}", .{ object_path, err });
 }

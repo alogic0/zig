@@ -434,7 +434,14 @@ fn expectClosing(p: *Parser, opening: TokenIndex, id: Token.Id) Error!void {
     };
 }
 
-pub fn err(p: *Parser, tok_i: TokenIndex, diagnostic: Diagnostic, args: anytype) Compilation.Error!void {
+pub fn err(p: *Parser, tok_i: TokenIndex, original: Diagnostic, args: anytype) Compilation.Error!void {
+    var diagnostic = original;
+    if (p.comp.strict_object_attributes and
+        (diagnostic.opt == .@"unknown-attributes" or diagnostic.opt == .@"ignored-attributes"))
+    {
+        diagnostic.kind = .@"error";
+        diagnostic.opt = null;
+    }
     if (p.extension_suppressed) {
         if (diagnostic.extension and diagnostic.kind == .off) return;
     }
@@ -2376,7 +2383,10 @@ fn initDeclarator(p: *Parser, decl_spec: *DeclSpec, decl_node: Node.Index) Error
     };
 
     try p.attributeSpecifierExtra(init_d.d.name);
+    const asm_tok = p.tok_i;
     init_d.asm_label = try p.assembly(.decl_label);
+    if (p.comp.strict_object_attributes and init_d.asm_label != null)
+        try p.err(asm_tok, .{ .fmt = "unsupported asm label in C object declaration", .kind = .@"error" }, .{});
     try p.attributeSpecifierExtra(init_d.d.name);
 
     init_d.d.qt = try p.wip_attrs.applyTypeAttrs(p, init_d.d.qt);

@@ -45,6 +45,9 @@ const Driver = @This();
 
 comp: *Compilation,
 diagnostics: *Diagnostics,
+/// Consume the checked tree before native code generation.
+emit_ir: ?*const fn (*Driver, Source, *const Tree) Compilation.Error!void = null,
+sanitize_undefined: bool = false,
 
 inputs: std.ArrayList(Source) = .empty,
 imacros: std.ArrayList(Source) = .empty,
@@ -461,6 +464,8 @@ pub fn parseArgs(
                 d.comp.langopts.dollars_in_identifiers = true;
             } else if (mem.eql(u8, arg, "-fno-dollars-in-identifiers")) {
                 d.comp.langopts.dollars_in_identifiers = false;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fsanitize=undefined")) {
+                d.sanitize_undefined = true;
             } else if (mem.eql(u8, arg, "-g")) {
                 strip = false;
             } else if (mem.eql(u8, arg, "-g0")) {
@@ -981,6 +986,7 @@ pub fn err(d: *Driver, fmt: []const u8, args: anytype) Compilation.Error!void {
 }
 
 pub fn warn(d: *Driver, fmt: []const u8, args: anytype) Compilation.Error!void {
+    if (d.emit_ir != null) return d.err(fmt, args);
     var bfa_buf: [1024]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, d.comp.gpa);
     var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
@@ -1262,6 +1268,10 @@ pub fn main(d: *Driver, tc: *Toolchain, args: []const []const u8, comptime fast_
     };
 
     const linking = !(d.only_preprocess or d.only_syntax or d.only_compile or d.only_preprocess_and_compile);
+    if (d.emit_ir != null and (linking or !d.only_compile or d.only_syntax or d.only_preprocess or
+        d.only_preprocess_and_compile or d.output_name == null or d.inputs.items.len != 1 or
+        d.link_objects.items.len != 0)) return d.fatal("expected exactly one C object job", .{});
+    if (d.emit_ir != null and d.diagnostics.errors != 0) return error.FatalError;
 
     if (d.inputs.items.len == 0) {
         return d.fatal("no input files", .{});
@@ -1522,6 +1532,7 @@ fn processSource(
     }
 
     if (comp.target.ofmt != .elf or comp.target.cpu.arch != .x86_64) {
+        if (d.emit_ir != null) return d.fatal("unsupported direct C object target", .{});
         return d.fatal(
             "unsupported target {s}-{s}-{s}, currently only x86-64 elf is supported",
             .{ @tagName(comp.target.cpu.arch), @tagName(comp.target.os.tag), @tagName(comp.target.abi) },
@@ -1529,6 +1540,8 @@ fn processSource(
     }
 
     const out_file_name = try d.getOutFileName(source, &name_buf);
+
+    if (d.emit_ir) |emit| return emit(d, source, &tree);
 
     if (d.use_assembly_backend) {
         const asm_fn = asm_gen_fn orelse return d.fatal(

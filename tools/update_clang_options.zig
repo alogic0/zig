@@ -24,6 +24,7 @@ const KnownOpt = struct {
 };
 
 const known_options = [_]KnownOpt{
+    .{ .name = "g0", .ident = "debug" },
     .{
         .name = "target",
         .ident = "target",
@@ -738,6 +739,13 @@ pub fn main(init: std.process.Init) !void {
     var serializer: std.zon.Serializer = .{ .writer = stdout };
     var top = try serializer.beginTuple(.{});
     serializer.indent_level = 0;
+
+    try top.field(ClangCliParam{
+        .name = "zllvm-object-provider",
+        .pd1 = false,
+        .pd2 = true,
+        .syntax = .separate,
+    }, .{ .emit_default_optional_fields = false });
 
     for (all_objects.items) |obj| {
         const name = obj.get("Name").?.string;

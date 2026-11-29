@@ -43,6 +43,7 @@ use_llvm: bool,
 use_lib_llvm: bool,
 /// Executable and identity used by the finalized Builder object pipeline.
 zllvm_provider: ?ZllvmProvider,
+c_tools: ?ZllvmProvider.CTools = null,
 /// If this is true then linker code is responsible for outputting an object
 /// file and then using LLD to link it together with the link options and other
 /// objects. Otherwise (depending on `use_llvm`) linker code directly outputs
@@ -105,6 +106,7 @@ pub const Options = struct {
     use_llvm: ?bool = null,
     use_lib_llvm: ?bool = null,
     zllvm_provider: ?ZllvmProvider = null,
+    c_tools: ?ZllvmProvider.CTools = null,
     use_lld: ?bool = null,
     use_clang: ?bool = null,
     use_new_linker: ?bool = null,
@@ -586,6 +588,7 @@ pub fn resolve(options: Options) ResolveError!Config {
         .use_llvm = use_llvm,
         .use_lib_llvm = use_lib_llvm,
         .zllvm_provider = options.zllvm_provider,
+        .c_tools = options.c_tools,
         .use_lld = use_lld,
         .wasi_exec_model = wasi_exec_model,
         .debug_format = debug_format,

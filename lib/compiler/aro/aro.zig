@@ -1,4 +1,5 @@
 pub const CodeGen = @import("aro/CodeGen.zig");
+pub const llvm_lower = @import("aro/llvm_lower.zig");
 pub const Compilation = @import("aro/Compilation.zig");
 pub const Diagnostics = @import("aro/Diagnostics.zig");
 pub const Driver = @import("aro/Driver.zig");

@@ -91,6 +91,9 @@ fn err(wip: *Wip, diagnostic: Diagnostic, args: anytype) !void {
 }
 
 fn errTok(wip: *Wip, tok: TokenIndex, diagnostic: Diagnostic, args: anytype) !void {
+    if (wip.current.parser.comp.strict_object_attributes and std.mem.eql(u8, diagnostic.fmt, Diagnostic.unimplemented.fmt)) {
+        return wip.current.parser.err(tok, .{ .fmt = "unsupported C object attribute {at}", .kind = .@"error" }, args);
+    }
     try wip.current.parser.err(tok, .{
         .fmt = diagnostic.fmt,
         .kind = diagnostic.kind,
