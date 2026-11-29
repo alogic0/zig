@@ -74,7 +74,7 @@ pub fn resolve(c: anytype) Error!void {
                 .alias => {},
                 .replaced => unreachable,
             }
-            if (a.ptrConst(c.b).aliasee != .no_init and a.getAliasee(c.b) != g)
+            if (a.ptrConst(c.b).aliasee != .no_init and a.ptrConst(c.b).aliasee.unwrap().global != g)
                 return c.fail(n, "conflicting target names on a C alias", .{});
             a.setAliasee(g.toConst(), c.b);
         }
@@ -95,14 +95,14 @@ pub fn resolve(c: anytype) Error!void {
                 .visiting => return c.fail(n, "cyclic C alias", .{}),
                 .complete => break,
             }
-            g = a.getAliasee(c.b);
+            g = a.ptrConst(c.b).aliasee.unwrap().global;
         }
         g = start;
         while (g.ptrConst(c.b).kind == .alias) {
             const a = g.ptrConst(c.b).kind.alias;
             if (state[@backingInt(a)] == .complete) break;
             state[@backingInt(a)] = .complete;
-            g = a.getAliasee(c.b);
+            g = a.ptrConst(c.b).aliasee.unwrap().global;
         }
     }
 }
