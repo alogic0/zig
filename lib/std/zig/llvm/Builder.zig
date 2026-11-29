@@ -9601,6 +9601,7 @@ pub const Metadata = packed struct(u32) {
                 local_metadata: ValueData,
                 local_inline: Metadata,
                 local_index: u32,
+                local_string: Metadata.String,
 
                 string: Metadata.String,
                 bool: bool,
@@ -9665,7 +9666,7 @@ pub const Metadata = packed struct(u32) {
                         else => unreachable,
                     },
                 }, w),
-                inline .local_inline, .local_index => |node, node_tag| {
+                inline .local_inline, .local_index, .local_string => |node, node_tag| {
                     if (data.specialized) |flags| {
                         if (flags.onlyPercent()) {
                             try w.print("{f} ", .{Type.metadata.fmt(builder, .percent)});
@@ -9761,7 +9762,8 @@ pub const Metadata = packed struct(u32) {
                     .metadata => |metadata| if (value == .none) .none else {
                         const unwrapped = metadata.unwrap(formatter.builder);
                         break :node switch (unwrapped.kind) {
-                            .string, .node => switch (try formatter.refUnwrapped(unwrapped)) {
+                            .string => .{ .local_string = unwrapped.toString() },
+                            .node => switch (try formatter.refUnwrapped(unwrapped)) {
                                 .@"inline" => |node| .{ .local_inline = node },
                                 .index => |node| .{ .local_index = node },
                                 else => unreachable,
