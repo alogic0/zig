@@ -72,6 +72,11 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     const template = std.mem.trim(u8, try literal(c, asm_node.asm_str), " \t\r\n");
     const numeric = @import("llvm_numeric_asm.zig");
     if (numeric.parse(template)) |op| return numeric.lower(c, n, asm_node, op);
+    const x87 = @import("llvm_x87_asm.zig");
+    if (std.mem.eql(u8, template, "fistpll %0")) return x87.fistp(c, n, asm_node);
+    if (std.mem.eql(u8, template, "fprem1; fnstsw %%ax")) return x87.remainderStep(c, n, asm_node);
+    if (template.len == 0 and asm_node.outputs.len == 0 and asm_node.inputs.len == 2)
+        return x87.addressInputs(c, n, asm_node);
     const atomic = @import("llvm_atomic_asm.zig");
     if (atomic.parse(template)) |op| return atomic.lower(c, n, asm_node, op);
     if (readsThreadPointer(template)) {
