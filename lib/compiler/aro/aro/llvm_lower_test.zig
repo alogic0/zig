@@ -184,3 +184,28 @@ test "C object lowering diagnoses unsupported GNU asm before writing IR" {
     try std.testing.expect(std.mem.find(u8, diagnostics.written(), "unsupported x86_64 GNU asm clobber 'rax'") != null);
     try std.testing.expectEqualStrings("", ir.written());
 }
+
+test "C object lowering admits empty-parameter non-prototype bodies and their direct calls" {
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\static int old();
+        \\int call(void) { return old(); }
+        \\static int old() { return 4; }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 @old()") != null);
+    for ([_][]const u8{
+        "extern int old(); int call(void) { return old(); }",
+        "int old() { return 7; } int call(void) { return old(3); }",
+        "int call(int (*p)()) { return p(); }",
+        "extern int old(); int call(void) { return old(3); }",
+    }) |source| {
+        ir.clearRetainingCapacity();
+        diagnostics.clearRetainingCapacity();
+        try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
+        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:") != null);
+        try std.testing.expectEqualStrings("", ir.written());
+    }
+}

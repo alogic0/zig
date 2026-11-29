@@ -126,12 +126,32 @@ fn extension(c: anytype, qt: QT) ?B.Attribute {
     return if (repr.signedness(comp) == .signed) .signext else .zeroext;
 }
 
+// A non-prototype C declaration can still name a known zero-parameter
+// definition. Only that resolved definition supplies a fixed ABI.
+fn hasEmptyDefinition(c: anytype, n: N) bool {
+    var node = n;
+    if (n.get(c.tree) == .call_expr) node = n.get(c.tree).call_expr.callee;
+    while (true) switch (node.get(c.tree)) {
+        .paren_expr => |p| node = p.operand,
+        .cast => |p| if (p.kind == .function_to_pointer) {
+            node = p.operand;
+        } else return false,
+        .decl_ref_expr => |ref| node = ref.decl,
+        .function => |decl| {
+            const def = if (decl.body != null) decl else (decl.definition orelse return false).get(c.tree).function;
+            const ty = def.qt.get(c.tree.comp, .func) orelse return false;
+            return def.body != null and ty.params.len == 0 and ty.kind != .variadic;
+        },
+        else => return false,
+    };
+}
+
 pub fn signature(c: anytype, f: Func, n: N) Error!Signature {
     switch (f.cc) {
         .default, .cdecl, .sysv_abi => {},
         else => return c.fail(n, "unsupported C calling convention", .{}),
     }
-    if (f.kind == .old_style) return c.fail(n, "unsupported old-style C function", .{});
+    if (f.kind == .old_style and (f.params.len != 0 or !hasEmptyDefinition(c, n))) return c.fail(n, "unsupported old-style C function", .{});
     var attrs: B.FunctionAttributes.Wip = .{};
     defer attrs.deinit(c.b);
     const return_shape = try shape(c, f.return_type, n, null);

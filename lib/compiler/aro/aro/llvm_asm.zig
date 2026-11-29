@@ -66,24 +66,25 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
         return c.fail(output.expr, "GNU asm syscall output must be a 64-bit integer", .{});
     const out_ptr = try Expr.address(c, output.expr);
     const input_constraints = [_][]const u8{ "a", "D", "S", "d" };
-    const regs = [_][]const u8{ "{rax}", "{rdi}", "{rsi}", "{rdx}" };
     var values: [4]B.Value = undefined;
-    const gpa = c.tree.comp.gpa;
-    var constraints: std.ArrayList(u8) = .empty;
-    defer constraints.deinit(gpa);
-    try constraints.appendSlice(gpa, "={rax}");
     for (asm_node.inputs, 0..) |input, i| {
         if (!std.mem.eql(u8, try literal(c, input.constraint), input_constraints[i]))
             return c.fail(input.constraint, "GNU asm syscall operand {d} requires constraint '{s}'", .{ i, input_constraints[i] });
         if (!input.expr.qt(c.tree).isInt(c.tree.comp) or try c.ty(input.expr.qt(c.tree), input.expr) != .i64)
             return c.fail(input.expr, "GNU asm syscall input must be a 64-bit integer", .{});
-        try constraints.append(gpa, ',');
-        try constraints.appendSlice(gpa, regs[i]);
         values[i] = try Expr.value(c, input.expr);
     }
-    try constraints.appendSlice(gpa, ",~{memory},~{rcx},~{r11}," ++ default_clobbers);
+    const clobbers = ",~{memory},~{rcx},~{r11}," ++ default_clobbers;
+    const accumulator = "={rax},{rax}";
+    const constraints: []const u8 = switch (asm_node.inputs.len) {
+        1 => accumulator ++ clobbers,
+        2 => accumulator ++ ",{rdi}" ++ clobbers,
+        3 => accumulator ++ ",{rdi},{rsi}" ++ clobbers,
+        4 => accumulator ++ ",{rdi},{rsi},{rdx}" ++ clobbers,
+        else => unreachable,
+    };
     const types: [4]B.Type = @splat(.i64);
     const ty = try c.b.fnType(.i64, types[0..asm_node.inputs.len], .normal);
-    const result = try c.w.callAsm(.none, ty, .{ .sideeffect = true }, try c.b.string("syscall"), try c.b.string(constraints.items), values[0..asm_node.inputs.len], "");
+    const result = try c.w.callAsm(.none, ty, .{ .sideeffect = true }, try c.b.string("syscall"), try c.b.string(constraints), values[0..asm_node.inputs.len], "");
     try Expr.store(c, output.expr, out_ptr, result);
 }
