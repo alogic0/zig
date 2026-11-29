@@ -142,10 +142,108 @@ fn readOnly(qt: QualType, comp: *const Compilation) bool {
     }
 }
 
+pub fn stringAddress(c: anytype, n: Node) Error!Builder.Constant {
+    const comp = c.tree.comp;
+    const literal = n.get(c.tree).string_literal_expr;
+    if (literal.qt.childType(comp).sizeof(comp) != 1)
+        return c.fail(n, "unsupported wide string literal", .{});
+    const contents = c.tree.value_map.get(n) orelse return c.fail(n, "missing string initializer", .{});
+    const name = try c.b.strtabStringFmt(".c.string.{d}", .{@backingInt(n)});
+    if (c.b.getGlobal(name)) |existing| return existing.toConst();
+    const init = try c.b.stringConst(try c.b.string(contents.toBytes(comp)));
+    const obj = try c.b.addVariable(name, init.typeOf(c.b), .default);
+    obj.ptr(c.b).global.setLinkage(.private, c.b);
+    obj.setMutability(.constant, c.b);
+    try obj.setInitializer(init, c.b);
+    return obj.toConst(c.b);
+}
+
+fn stringBase(tree: *const Tree, n: Node) ?Node {
+    var cur = n;
+    while (true) switch (cur.get(tree)) {
+        .string_literal_expr => return cur,
+        .paren_expr => |p| cur = p.operand,
+        .cast => |cast| switch (cast.kind) {
+            .array_to_pointer, .bitcast, .no_op => cur = cast.operand,
+            else => return null,
+        },
+        else => return null,
+    };
+}
+
+// A union has one fixed LLVM storage type, even when a different C member
+// supplies its initializer. Preserve the bytes of each source element and the
+// complete tail of the union after a smaller, more strictly aligned carrier.
+fn integerArrayUnion(c: anytype, n: Node, field: QualType, qt: QualType, ty: Builder.Type) Error!?Builder.Constant {
+    const comp = c.tree.comp;
+    const array = field.get(comp, .array) orelse return null;
+    if (!array.elem.isRealInt(comp)) return null;
+    const width = std.math.cast(usize, array.elem.sizeof(comp)) orelse return null;
+    if (width != 1 and width != 2 and width != 4 and width != 8) return null;
+    const storage = ty.structFields(c.b);
+    const head = storage[0];
+    const head_array = switch (head.tag(c.b)) {
+        .array, .small_array => true,
+        else => false,
+    };
+    const word = if (head_array) head.childType(c.b) else head;
+    if (!word.isInteger(c.b)) return null;
+    const word_bytes: usize = switch (word.scalarBits(c.b)) {
+        8 => 1,
+        16 => 2,
+        32 => 4,
+        64 => 8,
+        else => return null,
+    };
+    const data = try comp.gpa.alloc(u8, @intCast(qt.sizeof(comp)));
+    defer comp.gpa.free(data);
+    @memset(data, 0);
+    const count = std.math.cast(usize, field.arrayLen(comp) orelse return null) orelse return null;
+    const endian = comp.target.cpu.arch.endian();
+    switch (n.get(c.tree)) {
+        .array_init_expr => |init| {
+            var idx: usize = 0;
+            for (init.items) |item| {
+                const child = item.get(c.tree);
+                if (child == .array_filler_expr) {
+                    if (child.array_filler_expr.count > count - idx) return c.fail(item, "invalid C union array initializer length", .{});
+                    idx += @intCast(child.array_filler_expr.count);
+                    continue;
+                }
+                if (idx == count) return c.fail(item, "too many elements in C union array initializer", .{});
+                var raw: [8]u8 = undefined;
+                std.mem.writeInt(u64, &raw, try Bits.staticBits(c, item, @intCast(8 * width)), endian);
+                const from: usize = if (endian == .little) 0 else 8 - width;
+                @memcpy(data[idx * width ..][0..width], raw[from..][0..width]);
+                idx += 1;
+            }
+            if (idx != count) return c.fail(n, "incomplete C union array initializer", .{});
+        },
+        .string_literal_expr => {
+            const literal = c.tree.value_map.get(n) orelse return c.fail(n, "missing C string initializer", .{});
+            if (width != 1 or !literal.is(.bytes, comp)) return null;
+            const str = literal.toBytes(comp);
+            if (str.len > count and (str.len != count + 1 or str[count] != 0)) return c.fail(n, "C string exceeds its union member", .{});
+            const len = @min(str.len, count);
+            @memcpy(data[0..len], str[0..len]);
+        },
+        else => return null,
+    }
+    const word_count = if (head_array) head.aggregateLen(c.b) else 1;
+    const words = try comp.gpa.alloc(Builder.Constant, word_count);
+    defer comp.gpa.free(words);
+    for (words, 0..) |*val, i| val.* = try c.b.intConst(word, std.mem.readVarInt(u64, data[i * word_bytes ..][0..word_bytes], endian));
+    const first = if (head_array) try c.b.arrayConst(head, words) else words[0];
+    if (storage.len == 1) return try c.b.structConst(ty, &.{first});
+    const tail = try c.b.stringConst(try c.b.string(data[word_count * word_bytes ..]));
+    return try c.b.structConst(ty, &.{ first, tail });
+}
+
 pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
     const comp = c.tree.comp;
     const ty = try c.ty(qt, n);
     const node = n.get(c.tree);
+    if (ty.isPointer(c.b)) if (stringBase(c.tree, n)) |literal| return stringAddress(c, literal);
     switch (node) {
         .default_init_expr => return c.b.zeroInitConst(ty),
         .union_init_expr => |init| {
@@ -156,6 +254,9 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
             const storage = ty.structFields(c.b);
             const head_ty = storage[0];
             const tail_ty = if (storage.len == 2) storage[1] else Builder.Type.void;
+            if (field.is(comp, .array) and (try c.ty(field, item)) != head_ty) {
+                if (try integerArrayUnion(c, item, field, qt, ty)) |packed_value| return packed_value;
+            }
             const val = if (bit_width) |width|
                 try c.b.intConst(if (field.is(comp, .bool)) .i8 else try c.ty(field, item), try Bits.staticBits(c, item, @intCast(width)))
             else
@@ -256,7 +357,8 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
     if (c.tree.value_map.get(n)) |v| {
         if (ty.isPointer(c.b) and v.is(.pointer, comp)) {
             const ref = comp.interner.get(v.ref()).pointer;
-            const ptr = (try c.lookup(@fromBackingInt(ref.node))).toConst() orelse
+            const base: Node = @fromBackingInt(ref.node);
+            const ptr = if (stringBase(c.tree, base)) |literal| try stringAddress(c, literal) else (try c.lookup(base)).toConst() orelse
                 return c.fail(n, "C static initializer requires a constant address", .{});
             var storage: Interner.Tag.Int.BigIntSpace = undefined;
             const offset = comp.interner.get(ref.offset).toBigInt(&storage);

@@ -73,19 +73,7 @@ fn addressMode(c: anytype, n: N, allow_one_past: bool) Error!B.Value {
                 try Sanitize.bounds(c, n, base.cast.operand.qt(c.tree), idx_qt, index, allow_one_past);
             return ptrOffset(c, n, ptr, sub.qt, index, idx_qt, false);
         },
-        .string_literal_expr => |str| {
-            if (str.qt.childType(c.tree.comp).sizeof(c.tree.comp) != 1)
-                return c.fail(n, "unsupported wide string literal", .{});
-            const contents = c.tree.value_map.get(n) orelse return c.fail(n, "missing string initializer", .{});
-            const name = try c.b.strtabStringFmt(".c.string.{d}", .{@backingInt(n)});
-            if (c.b.getGlobal(name)) |existing| return existing.toValue();
-            const init = try c.b.stringConst(try c.b.string(contents.toBytes(c.tree.comp)));
-            const var_idx = try c.b.addVariable(name, init.typeOf(c.b), .default);
-            var_idx.ptr(c.b).global.setLinkage(.private, c.b);
-            var_idx.setMutability(.constant, c.b);
-            try var_idx.setInitializer(init, c.b);
-            return var_idx.toValue(c.b);
-        },
+        .string_literal_expr => return (try @import("llvm_globals.zig").stringAddress(c, n)).toValue(),
         else => |tag| return c.fail(n, "unsupported C lvalue '{s}'", .{@tagName(tag)}),
     }
 }

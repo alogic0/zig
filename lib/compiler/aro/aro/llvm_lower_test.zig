@@ -681,3 +681,20 @@ test "C x87 quiet and signaling comparisons and rounded conversions use their ty
     for ([_][]const u8{ "constrained.fcmp.f80", "constrained.fcmps.f80", "constrained.fpext.f80.f32", "constrained.fpext.f80.f64", "constrained.fptrunc.f32.f80", "constrained.fptrunc.f64.f80", "constrained.sitofp.f80.i32" }) |needle|
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
 }
+
+test "static string pointer tables and alternate integer-array unions preserve bytes and relocations" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\struct Row { int x; const char *word; };
+        \\const struct Row rows[] = { { -9, "a\0b" }, { 4, "" } };
+        \\union U { signed char b[20]; unsigned w[4]; };
+        \\const union U value = { .b = { [3]=1, [4]=-1, [19]=42 } };
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "@rows =", "ptr @.c.string.", "@value =", "i32 16777216", "i32 255" }) |s| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), s) != null);
+    }
+}
