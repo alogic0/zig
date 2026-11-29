@@ -1247,6 +1247,15 @@ pub fn errorDescription(e: anyerror) []const u8 {
 /// The entry point of the Aro compiler.
 /// **MAY call `exit` if `fast_exit` is set.**
 pub fn main(d: *Driver, tc: *Toolchain, args: []const []const u8, comptime fast_exit: bool, asm_gen_fn: ?AsmCodeGenFn) (Compilation.Error || std.Io.Cancelable)!void {
+    return d.mainImpl(tc, args, fast_exit, asm_gen_fn);
+}
+
+/// The SDK driver supplies all header paths and owns assembly and linking.
+pub fn compileTree(d: *Driver, args: []const []const u8) (Compilation.Error || std.Io.Cancelable)!void {
+    return d.mainImpl(null, args, false, null);
+}
+
+fn mainImpl(d: *Driver, tc: anytype, args: []const []const u8, comptime fast_exit: bool, asm_gen_fn: ?AsmCodeGenFn) (Compilation.Error || std.Io.Cancelable)!void {
     const user_macros = macros: {
         var macro_buf: std.ArrayList(u8) = .empty;
         defer macro_buf.deinit(d.comp.gpa);
@@ -1283,14 +1292,13 @@ pub fn main(d: *Driver, tc: *Toolchain, args: []const []const u8, comptime fast_
         try d.err("{s}: linker input file unused because linking not done", .{obj});
     };
 
-    tc.discover() catch |er| switch (er) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.TooManyMultilibs => return d.fatal("found more than one multilib with the same priority", .{}),
-    };
-    tc.defineSystemIncludes() catch |er| switch (er) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FatalError => return error.FatalError,
-    };
+    if (@TypeOf(tc) != @TypeOf(null)) {
+        tc.discover() catch |er| switch (er) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyMultilibs => return d.fatal("found more than one multilib with the same priority", .{}),
+        };
+        try tc.defineSystemIncludes();
+    }
     try d.comp.initSearchPath(d.includes.items, d.verbose_search_path);
 
     const builtin_macros = d.comp.generateBuiltinMacros(d.system_defines) catch |er| switch (er) {
@@ -1309,7 +1317,7 @@ pub fn main(d: *Driver, tc: *Toolchain, args: []const []const u8, comptime fast_
         if (fast_exit) d.exitWithCleanup(1);
         return;
     }
-    if (linking) {
+    if (@TypeOf(tc) != @TypeOf(null) and linking) {
         try d.invokeLinker(tc, fast_exit);
     }
     if (fast_exit) std.process.exit(0);
@@ -1420,7 +1428,7 @@ fn invokeAssembler(d: *Driver, tc: *Toolchain, input_path: []const u8, output_pa
 
 fn processSource(
     d: *Driver,
-    tc: *Toolchain,
+    tc: anytype,
     source: Source,
     builtin: Source,
     user_macros: Source,
@@ -1531,8 +1539,8 @@ fn processSource(
         return;
     }
 
+    if (@TypeOf(tc) == @TypeOf(null)) return d.emit_ir.?(d, source, &tree);
     if (comp.target.ofmt != .elf or comp.target.cpu.arch != .x86_64) {
-        if (d.emit_ir != null) return d.fatal("unsupported direct C object target", .{});
         return d.fatal(
             "unsupported target {s}-{s}-{s}, currently only x86-64 elf is supported",
             .{ @tagName(comp.target.cpu.arch), @tagName(comp.target.os.tag), @tagName(comp.target.abi) },
@@ -1540,8 +1548,6 @@ fn processSource(
     }
 
     const out_file_name = try d.getOutFileName(source, &name_buf);
-
-    if (d.emit_ir) |emit| return emit(d, source, &tree);
 
     if (d.use_assembly_backend) {
         const asm_fn = asm_gen_fn orelse return d.fatal(

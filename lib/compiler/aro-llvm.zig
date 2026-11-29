@@ -30,9 +30,7 @@ pub fn main(init: std.process.Init) !void {
         .emit_ir = emit,
     };
     defer driver.deinit();
-    var tc: aro.Toolchain = .{ .driver = &driver };
-    defer tc.deinit();
-    driver.main(&tc, args, false, null) catch |err| switch (err) {
+    driver.compileTree(args) catch |err| switch (err) {
         error.FatalError => std.process.exit(1),
         else => |e| return e,
     };
@@ -45,7 +43,7 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
         return d.fatal("unsupported direct C object target", .{});
     const debug_lines = d.comp.code_gen_options.debug != .strip;
     const cwd = std.zig.getResolvedCwd(d.comp.io, d.comp.arena) catch |err|
-        return d.fatal("unable to resolve compilation directory: {t}", .{err});
+        return d.fatal("unable to resolve compilation directory: {s}", .{@errorName(err)});
     var builder = try std.zig.llvm.Builder.init(.{
         .allocator = d.comp.gpa,
         .target = &target,
@@ -62,5 +60,5 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     if (d.diagnostics.errors != 0) return error.FatalError;
     const path = d.output_name.?;
     builder.printToFilePath(d.comp.io, d.comp.cwd, path) catch |err|
-        return d.fatal("unable to write C LLVM IR '{s}': {t}", .{ path, err });
+        return d.fatal("unable to write C LLVM IR '{s}': {s}", .{ path, @errorName(err) });
 }
