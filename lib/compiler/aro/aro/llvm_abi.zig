@@ -11,6 +11,7 @@ const Func = TS.Type.Func;
 const Error = @import("Compilation.zig").Error;
 const Expr = @import("llvm_expr.zig");
 const Sanitize = @import("llvm_sanitize.zig");
+const Bits = @import("llvm_bit_fields.zig");
 
 pub fn recordType(c: anytype, qt: QT, n: N) Error!B.Type {
     const comp = c.tree.comp;
@@ -23,7 +24,12 @@ pub fn recordType(c: anytype, qt: QT, n: N) Error!B.Type {
         var carrier_size: u64 = 0;
         var max_size: u64 = 0;
         for (r.fields) |f| {
-            if (f.bit_width != .null or f.layout.offset_bits != 0) return c.fail(n, "unsupported C union bit-field layout", .{});
+            if (f.bit_width.unpack()) |width| {
+                if (f.name_tok == 0) continue;
+                if (!f.qt.isRealInt(comp) or width == 0 or width > 64)
+                    return c.fail(n, "unsupported C union bit-field type or width", .{});
+            }
+            if (f.layout.offset_bits != 0) return c.fail(n, "unsupported C union member offset", .{});
             const size = f.qt.sizeofOrNull(comp) orelse return c.fail(n, "incomplete C union member", .{});
             const member_align = f.qt.alignof(comp);
             if (member_align > alignment or (member_align == alignment and size > carrier_size)) {
@@ -42,17 +48,17 @@ pub fn recordType(c: anytype, qt: QT, n: N) Error!B.Type {
         if (carrier_size == size) return c.b.structType(.normal, &.{head});
         return c.b.structType(.normal, &.{ head, try c.b.arrayType(size - carrier_size, .i8) });
     }
+    if (Bits.has(r)) return Bits.record(c, qt, n);
     const fields = try comp.gpa.alloc(B.Type, r.fields.len);
     defer comp.gpa.free(fields);
     var pos: u64 = 0;
     var max_alignment: u64 = 1;
-    for (r.fields, fields) |f, *out| {
-        if (f.bit_width != .null) return c.fail(n, "unsupported C bit-field layout", .{});
+    for (r.fields, fields, 0..) |f, *out, i| {
         const alignment = f.qt.alignof(comp);
-        const size = f.qt.sizeofOrNull(comp) orelse return c.fail(n, "unsupported flexible record member", .{});
+        const size = f.qt.sizeofOrNull(comp) orelse if (Bits.flexible(c, f.qt)) @as(u64, 0) else return c.fail(n, "incomplete C record member", .{});
         pos = std.mem.alignForward(u64, pos, alignment);
         if (f.layout.offset_bits != pos * 8) return c.fail(n, "unsupported non-natural C field alignment", .{});
-        out.* = if (f.qt.is(comp, .bool)) .i8 else try c.ty(f.qt, n);
+        out.* = try Bits.fieldType(c, f, i + 1 == r.fields.len, n);
         pos += size;
         max_alignment = @max(max_alignment, alignment);
     }
@@ -77,6 +83,12 @@ fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!v
             try countLeaves(c, n, element, pos + @as(usize, @intCast(element.sizeof(comp))), classes);
         },
         .@"struct", .@"union" => |record| for (record.fields) |f| {
+            if (f.bit_width.unpack()) |width| {
+                if (f.name_tok == 0 or width == 0) continue;
+                const start = pos * 8 + f.layout.offset_bits;
+                for (start / 64..(start + width + 63) / 64) |lane| classes[lane] = .gp;
+                continue;
+            }
             try countLeaves(c, n, f.qt, pos + @as(usize, @intCast(f.layout.offset_bits / 8)), classes);
         },
         .array => |arr| {
@@ -124,6 +136,10 @@ fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
         return .{ .kind = .scalar };
     }
     _ = try c.ty(qt, n);
+    if (qt.getRecord(comp)) |record| {
+        const fields = record.fields;
+        if (fields.len > 0 and Bits.flexible(c, fields[fields.len - 1].qt)) return c.fail(n, "unsupported by-value C ABI for flexible array record", .{});
+    }
     const size = qt.sizeof(comp);
     if (size > 16) return .{ .kind = .memory };
     var classes = [2]Class{ .empty, .empty };
@@ -372,6 +388,7 @@ pub fn memberAddress(c: anytype, n: N, a: Tree.Node.MemberAccess, through_ptr: b
         if (checked_type) |ct| if (!ct.base(comp).qt.@"volatile")
             try Sanitize.pointerAccess(c, n, ct, ptr, .member_access);
     }
+    if (try Bits.location(c, qt, a.member_index, n)) |loc| return at(c, ptr, @intCast(loc.byte));
     return at(c, ptr, @intCast(r.fields[a.member_index].layout.offset_bits / 8));
 }
 

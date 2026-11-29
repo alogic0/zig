@@ -530,3 +530,22 @@ test "fixed C type queries select a conditional arm without losing evaluated eff
     try std.testing.expect(std.mem.find(u8, ir.written(), "@wide") == null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir.written(), "call i32 @effect("));
 }
+
+test "C SysV bit-field volatile neighbors and flexible array layout" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\struct Header { char tag; unsigned char active:1; signed char code:3; int values[]; };
+        \\_Static_assert(sizeof(struct Header) == 4, "header size");
+        \\_Static_assert(__builtin_offsetof(struct Header, values) == 4, "tail offset");
+        \\struct Header state = { .active = 1, .code = -2 };
+        \\int update(volatile struct Header *p, int v) { p->active = v; return p->code; }
+        \\int tail(struct Header *p, unsigned n) { return p->values[n]; }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "[0 x i32]", "@state = ", "load volatile i8", "store volatile i8", "define i32 @update(", "define i32 @tail(" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+}

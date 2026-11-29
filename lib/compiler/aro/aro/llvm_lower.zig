@@ -9,6 +9,7 @@ const Compilation = @import("Compilation.zig");
 const Expr = @import("llvm_expr.zig");
 const Abi = @import("llvm_abi.zig");
 const Globals = @import("llvm_globals.zig");
+const Bits = @import("llvm_bit_fields.zig");
 const Debug = @import("llvm_debug.zig");
 const Aliases = @import("llvm_aliases.zig");
 const Error = Compilation.Error;
@@ -501,8 +502,12 @@ const Context = struct {
                     const init = node.union_init_expr;
                     if (init.initializer) |child| {
                         const field = r.fields[init.field_index];
-                        try c.initialize(slot, subobjectType(field.qt, access), child);
-                        initialized = field.qt.sizeof(comp);
+                        if (try Bits.location(c, qt, init.field_index, n)) |loc| {
+                            initialized = try Bits.initializeUnion(c, loc, child, slot, access);
+                        } else {
+                            try c.initialize(slot, subobjectType(field.qt, access), child);
+                            initialized = field.qt.sizeof(comp);
+                        }
                     }
                 }
                 const size = qt.sizeof(comp);
@@ -510,11 +515,22 @@ const Context = struct {
                     const tail = if (initialized == 0) slot else try c.w.gep(.normal, .i8, slot, &.{try c.b.intValue(.i64, initialized)}, "");
                     _ = try c.w.callMemSet(tail, if (initialized == 0) alignment else .fromByteUnits(1), try c.b.intValue(.i8, 0), try c.b.intValue(.i64, size - initialized), access, false);
                 }
-            } else if (node == .struct_init_expr) {
-                if (r.fields.len != node.struct_init_expr.items.len) return c.fail(n, "invalid C struct initializer", .{});
-                for (r.fields, node.struct_init_expr.items) |field, item| try c.initialize(try Abi.memberAt(c, slot, field), subobjectType(field.qt, access), item);
-            } else if (node == .default_init_expr) {
-                for (r.fields) |field| try c.initialize(try Abi.memberAt(c, slot, field), subobjectType(field.qt, access), n);
+            } else if (node == .struct_init_expr or node == .default_init_expr) {
+                const items = if (node == .struct_init_expr) node.struct_init_expr.items else null;
+                if (items) |list| if (r.fields.len != list.len) return c.fail(n, "invalid C struct initializer", .{});
+                var i: usize = 0;
+                while (i < r.fields.len) {
+                    const field = r.fields[i];
+                    if (field.bit_width != .null) {
+                        i = try Bits.initialize(c, qt, r.fields, items, i, slot, access, n);
+                        continue;
+                    }
+                    const item = if (items) |list| list[i] else n;
+                    if (Bits.flexible(c, field.qt)) {
+                        if (item.get(c.tree) != .default_init_expr) return c.fail(item, "unsupported initialized flexible array member", .{});
+                    } else try c.initialize(try Abi.memberAt(c, slot, field), subobjectType(field.qt, access), item);
+                    i += 1;
+                }
             } else try Abi.copy(c, n, qt, slot, try Expr.value(c, n));
             return;
         }

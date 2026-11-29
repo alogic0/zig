@@ -23,6 +23,7 @@ const QualType = @import("TypeStore.zig").QualType;
 const Interner = @import("../backend.zig").Interner;
 const Abi = @import("llvm_abi.zig");
 const Complex = @import("llvm_complex.zig");
+const Bits = @import("llvm_bit_fields.zig");
 const Sanitize = @import("llvm_sanitize.zig");
 const Debug = @import("llvm_debug.zig");
 
@@ -124,6 +125,7 @@ pub fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
     const qt = lvalueType(c, origin);
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C load", .{});
     const access = volatileAccess(qt, c);
+    if (try Bits.fromNode(c, origin)) |loc| return Bits.load(c, loc, n, ptr, access);
     if (c.options.sanitize_undefined) {
         try checkAccess(c, origin, qt, ptr, access, false);
         if (qt.is(c.tree.comp, .bool)) {
@@ -141,23 +143,34 @@ pub fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
 
 pub fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
     const origin = lvalueOrigin(c, n);
+    _ = try storeValue(c, origin, ptr, val);
+}
+
+fn storeValue(c: anytype, origin: N, ptr: B.Value, val: B.Value) Error!B.Value {
     const qt = lvalueType(c, origin);
-    if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C store", .{});
+    if (qt.is(c.tree.comp, .atomic)) return c.fail(origin, "unsupported atomic C store", .{});
     const access = volatileAccess(qt, c);
+    if (try Bits.fromNode(c, origin)) |loc| return Bits.store(c, loc, origin, ptr, val, access);
     if (c.options.sanitize_undefined) try checkAccess(c, origin, qt, ptr, access, true);
     if (access == .@"volatile" and (origin.get(c.tree) == .imag_expr or origin.get(c.tree) == .real_expr) and qt.is(c.tree.comp, .float)) {
-        const scalar_ty = try c.ty(qt, n);
+        const scalar_ty = try c.ty(qt, origin);
         const bits = try c.w.cast(.bitcast, val, try c.b.intType(scalar_ty.scalarBits(c.b)), "");
         _ = try c.w.store(access, bits, ptr, .fromByteUnits(qt.alignof(c.tree.comp)));
-        return;
+        return val;
     }
-    if (qt.is(c.tree.comp, .complex))
-        return Complex.write(c, n, qt, ptr, try Complex.read(c, n, qt, val, .normal), access);
-    if (Abi.storedAggregate(qt, c.tree.comp)) return Abi.copy(c, n, qt, ptr, val);
+    if (qt.is(c.tree.comp, .complex)) {
+        try Complex.write(c, origin, qt, ptr, try Complex.read(c, origin, qt, val, .normal), access);
+        return val;
+    }
+    if (qt.getRecord(c.tree.comp) != null) {
+        try Abi.copy(c, origin, qt, ptr, val);
+        return val;
+    }
     // C _Bool occupies one byte in an object even though expression values
     // use i1. Materialize the canonical 0/1 representation on each write.
     const stored = if (qt.is(c.tree.comp, .bool)) try c.w.cast(.zext, val, .i8, "") else val;
     _ = try c.w.store(access, stored, ptr, .fromByteUnits(qt.alignof(c.tree.comp)));
+    return val;
 }
 
 fn checkAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, access: B.MemoryAccessKind, is_store: bool) Error!void {
@@ -412,8 +425,8 @@ fn increment(c: anytype, n: N, un: Tree.Node.Unary, decrement: bool, post: bool)
             break :result try Sanitize.arithmetic(c, n, op, old, one, un.qt);
         break :result try c.w.bin(op, old, one, "");
     };
-    try store(c, un.operand, ptr, result);
-    return if (post) old else result;
+    const stored = try storeValue(c, lvalueOrigin(c, un.operand), ptr, result);
+    return if (post) old else stored;
 }
 
 pub fn value(c: anytype, n: N) Error!B.Value {
@@ -448,7 +461,8 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .builtin_call_expr => |b| {
             const name = c.tree.tokSlice(b.builtin_tok);
             if (std.mem.eql(u8, name, "__builtin_inf") or std.mem.eql(u8, name, "__builtin_inff") or
-                std.mem.eql(u8, name, "__builtin_nan") or std.mem.eql(u8, name, "__builtin_nanf"))
+                std.mem.eql(u8, name, "__builtin_nan") or std.mem.eql(u8, name, "__builtin_nanf") or
+                std.mem.eql(u8, name, "__builtin_offsetof") or std.mem.eql(u8, name, "__builtin_bitoffsetof"))
                 return literal(c, n);
             return Abi.builtin(c, n, b);
         },
@@ -553,8 +567,7 @@ pub fn value(c: anytype, n: N) Error!B.Value {
             defer c.compound_value = prev;
             if (node != .assign_expr) c.compound_value = ptr;
             const v = try value(c, bin.rhs);
-            try store(c, bin.lhs, ptr, v);
-            return v;
+            return storeValue(c, lvalueOrigin(c, bin.lhs), ptr, v);
         },
         .bool_not_expr => |un| return intCast(c, try c.w.not(try truth(c, un.operand), ""), try c.ty(un.qt, n), .unsigned),
         .negate_expr => |un| {

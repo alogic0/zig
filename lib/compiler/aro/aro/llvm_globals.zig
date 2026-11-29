@@ -4,6 +4,7 @@ const Compilation = @import("Compilation.zig");
 const Tree = @import("Tree.zig");
 const QualType = @import("TypeStore.zig").QualType;
 const Interner = @import("../backend.zig").Interner;
+const Bits = @import("llvm_bit_fields.zig");
 const Node = Tree.Node.Index;
 const Error = Compilation.Error;
 
@@ -151,17 +152,21 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
             const r = qt.get(comp, .@"union") orelse return c.fail(n, "invalid C union initializer", .{});
             const item = init.initializer orelse return c.b.zeroInitConst(ty);
             const field = r.fields[init.field_index].qt;
+            const bit_width = r.fields[init.field_index].bit_width.unpack();
             const storage = ty.structFields(c.b);
             const head_ty = storage[0];
             const tail_ty = if (storage.len == 2) storage[1] else Builder.Type.void;
-            const val = try initializer(c, item, field);
+            const val = if (bit_width) |width|
+                try c.b.intConst(if (field.is(comp, .bool)) .i8 else try c.ty(field, item), try Bits.staticBits(c, item, @intCast(width)))
+            else
+                try initializer(c, item, field);
             if (val.isZeroInit(c.b)) return c.b.zeroInitConst(ty);
             const head = if (val.typeOf(c.b) == head_ty) val else blk: {
                 // Reinterpret an alternate scalar member into the chosen storage
                 // on this little-endian target. Preserve negative integer and FP
                 // bit patterns and clear any bytes following a shorter member.
                 const value = c.tree.value_map.get(item) orelse return c.fail(item, "unsupported alternate C union initializer", .{});
-                const bits: u64 = if (field.is(comp, .bool)) @intFromBool(value.toBool(comp)) else if (value.is(.int, comp)) int: {
+                const bits: u64 = if (bit_width) |width| try Bits.staticBits(c, item, @intCast(width)) else if (field.is(comp, .bool)) @intFromBool(value.toBool(comp)) else if (value.is(.int, comp)) int: {
                     const raw = value.toInt(u64, comp) orelse @as(u64, @bitCast(value.toInt(i64, comp) orelse return c.fail(item, "unsupported wide C union initializer", .{})));
                     const width = field.sizeof(comp) * 8;
                     if (width > 64) return c.fail(item, "unsupported wide C union initializer", .{});
@@ -186,6 +191,7 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
         .struct_init_expr => |init| {
             const r = qt.get(comp, .@"struct") orelse return c.fail(n, "invalid C struct initializer", .{});
             if (init.items.len != r.fields.len) return c.fail(n, "invalid C struct initializer length", .{});
+            if (Bits.has(r)) return Bits.constant(c, qt, n, init.items);
             const fields = try comp.gpa.alloc(Builder.Constant, r.fields.len);
             defer comp.gpa.free(fields);
             for (r.fields, init.items, fields) |field, item, *out| {
@@ -197,6 +203,9 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
                     };
                     if (!value.is(.int, comp)) return c.fail(item, "invalid C boolean initializer", .{});
                     out.* = try c.b.intConst(.i8, @intFromBool(value.toBool(comp)));
+                } else if (Bits.flexible(c, field.qt)) {
+                    if (item.get(c.tree) != .default_init_expr) return c.fail(item, "unsupported initialized flexible array member", .{});
+                    out.* = try c.b.zeroInitConst(try Bits.fieldType(c, field, true, n));
                 } else out.* = try initializer(c, item, field.qt);
             }
             return c.b.structConst(ty, fields);
