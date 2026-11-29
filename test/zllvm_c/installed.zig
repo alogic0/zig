@@ -114,6 +114,11 @@ pub fn main(init: std.process.Init) !void {
     try c.write("labels.c", "int name(void) __asm__(\"label\"); int name(void){return 0;}\n");
     const label = try c.cc("asm-label", &.{ "-w", "labels.c", "-o", "labels.o" }, false);
     try c.contains(label.stderr, "asm label");
+    try c.write("unused-label.c", "extern int other(void) __asm__(\"renamed\"); int local(void){return 3;}\n");
+    _ = try c.cc("unused-asm-label", &.{ "unused-label.c", "-o", "label.o" }, true);
+    try c.write("unused-label.c", "extern int other(void) __asm__(\"renamed\"); int local(void){return other();}\n");
+    const called = try c.cc("used-asm-label", &.{ "-w", "unused-label.c", "-o", "label.o" }, false);
+    try c.contains(called.stderr, "asm label");
     try c.write("guard.c", "extern void escape(char *); void guard(void){char local[24]; escape(local);}\n");
     _ = try c.cc("guard-opt-out", &.{ "-fno-stack-protector", "guard.c", "-o", "guard.o" }, true);
     const guard = try c.read("guard.o");

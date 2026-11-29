@@ -712,6 +712,8 @@ pub fn parseArgs(
                     path = args[i];
                 }
                 // ignore for now
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-v")) {
+                d.verbose_search_path = true;
             } else if (mem.eql(u8, arg, "-Wp,-v")) {
                 // TODO this is not how this argument should work
                 d.verbose_search_path = true;

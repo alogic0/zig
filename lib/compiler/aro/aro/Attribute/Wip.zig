@@ -541,6 +541,15 @@ pub fn applyDeclAttrsExtra(
             },
             .keyword => |keyword_attr| switch (keyword_attr) {
                 ._Alignas, .alignas => try wip.applyAlignment(),
+                .asm_label => {
+                    if (!p.comp.strict_object_attributes) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{ .function, .variable })) continue;
+                    if (try wip.argCount(1)) continue;
+                    try wip.add(.{ .asm_label = .{ .name = attr.args(wip)[0].val } });
+                },
                 ._cdecl,
                 .__cdecl,
                 ._fastcall,

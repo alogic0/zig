@@ -2383,10 +2383,7 @@ fn initDeclarator(p: *Parser, decl_spec: *DeclSpec, decl_node: Node.Index) Error
     };
 
     try p.attributeSpecifierExtra(init_d.d.name);
-    const asm_tok = p.tok_i;
     init_d.asm_label = try p.assembly(.decl_label);
-    if (p.comp.strict_object_attributes and init_d.asm_label != null)
-        try p.err(asm_tok, .{ .fmt = "unsupported asm label in C object declaration", .kind = .@"error" }, .{});
     try p.attributeSpecifierExtra(init_d.d.name);
 
     init_d.d.qt = try p.wip_attrs.applyTypeAttrs(p, init_d.d.qt);
