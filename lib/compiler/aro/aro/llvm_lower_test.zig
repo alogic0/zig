@@ -458,18 +458,18 @@ test "C x87 object layout uses target storage bytes for long double arrays and r
     try std.testing.expect(std.mem.find(u8, ir.written(), "ret i64 16") != null);
 }
 
-test "C x87 call boundary diagnoses unsupported long double register convention" {
+test "C x87 scalar signature keeps the physical SysV argument and result type" {
     const target = @import("builtin").target;
     if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
     var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer ir.deinit();
     var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer diagnostics.deinit();
-    try std.testing.expectError(error.FatalError, emit(
+    try emit(
         \\long double cross(long double v) { return v; }
-    , &diagnostics.writer, &ir.writer));
-    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "unsupported x87 long double") != null);
-    try std.testing.expectEqualStrings("", ir.written());
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expect(std.mem.find(u8, ir.written(), "define x86_fp80 @cross(x86_fp80") != null);
 }
 
 test "dynamic C rounding is preserved in scalar operations and conversions" {

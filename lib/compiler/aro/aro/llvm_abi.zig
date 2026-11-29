@@ -106,8 +106,10 @@ fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
     const comp = c.tree.comp;
     if (!storedAggregate(qt, comp)) {
         if (qt.get(comp, .float)) |f| {
-            if (f.bits(comp) == 80)
-                return c.fail(n, "unsupported x87 long double at a C call boundary", .{});
+            // The x86-64 SysV ABI passes scalar x87 operands in 16-byte
+            // stack slots and returns the result in ST(0). The backend owns
+            // those locations. Neither consumes a GP or SSE argument register.
+            if (f.bits(comp) == 80) return .{ .kind = .scalar };
         }
         if (regs) |r| {
             if (qt.is(comp, .float)) {
