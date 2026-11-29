@@ -111,7 +111,7 @@ pub fn emit(
     try provider.emitRaw(comp, arena, &emit_args, opt_path, object_path);
 }
 
-const c_emit_args = emit_args[0 .. emit_args.len - 1].* ++ [_][]const u8{"--passes=verify"};
+const c_emit_args = emit_args[0 .. emit_args.len - 1].* ++ [_][]const u8{ "--passes=verify", "--noexecstack" };
 
 pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool) link.Error!void {
     var flags: std.ArrayList([]const u8) = .empty;

@@ -61,14 +61,23 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
-    const elf = try c.run("month-elf", &.{ "/usr/bin/readelf", "-hsW", "month.o" }, true);
+    const elf = try c.run("month-elf", &.{ "/usr/bin/readelf", "-hsSW", "month.o" }, true);
     try c.contains(elf.stdout, "REL (Relocatable file)");
     try c.contains(elf.stdout, "Advanced Micro Devices X86-64");
     try c.contains(elf.stdout, " __month_to_secs");
+    try c.contains(elf.stdout, ".note.GNU-stack");
     try c.write("caller.c", "int __month_to_secs(int,int);\nint main(void){return __month_to_secs(0,0)!=0 || __month_to_secs(2,1)!=5184000 || __month_to_secs(11,0)!=28857600;}\n");
     _ = try c.run("reference-caller", &.{ args[3], "-c", "caller.c", "-o", "caller.o" }, true);
     _ = try c.run("link-caller", &.{ args[3], "--ld-path=/usr/bin/ld", "-no-pie", "caller.o", "month.o", "-o", "caller" }, true);
     _ = try c.run("run-caller", &.{"./caller"}, true);
+    const stack = try c.run("linked-stack", &.{ "/usr/bin/readelf", "-lW", "caller" }, true);
+    var headers = std.mem.tokenizeScalar(u8, stack.stdout, '\n');
+    while (headers.next()) |line| {
+        if (std.mem.find(u8, line, "GNU_STACK") != null) {
+            try c.contains(line, " RW ");
+            break;
+        }
+    } else return error.MissingStackHeader;
     _ = try c.cc("month-warm", &month_args, true);
     const warm = try evidence.readFileAlloc(c.io, "month-warm.execve", a, .limited(65536));
     if (std.mem.find(u8, warm, "/aro-llvm\"") != null or std.mem.find(u8, warm, "/z_llvm\"") != null) return error.WarmCacheMiss;
