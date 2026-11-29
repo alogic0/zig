@@ -8,9 +8,10 @@ const Asm = @import("llvm_asm.zig");
 const N = Tree.Node.Index;
 const Error = @import("Compilation.zig").Error;
 
-pub const Operation = enum { compare_exchange, exchange, fetch_add, bit_and, bit_or, increment32, decrement32 };
+pub const Operation = enum { compare_exchange, exchange, fetch_add, bit_and, bit_or, increment32, decrement32, fenced_store32 };
 
 pub fn parse(template: []const u8) ?Operation {
+    if (std.mem.eql(u8, template, "mov %1, %0 ; lock ; orl $0,(%%rsp)")) return .fenced_store32;
     const space = " \t\r\n";
     var insn = template;
     const locked = std.mem.startsWith(u8, insn, "lock");
@@ -87,7 +88,7 @@ pub fn lower(c: anytype, n: N, asm_node: Tree.Node.AsmStmt, op: Operation) Error
     }
     if (!memory) return c.fail(n, "atomic GNU asm requires a memory clobber", .{});
     switch (op) {
-        .bit_and, .bit_or, .increment32, .decrement32 => return memoryUpdate(c, n, asm_node, op),
+        .bit_and, .bit_or, .increment32, .decrement32, .fenced_store32 => return memoryUpdate(c, n, asm_node, op),
         else => {},
     }
     const compare = op == .compare_exchange;
@@ -137,7 +138,7 @@ fn memoryUpdate(c: anytype, n: N, asm_node: Tree.Node.AsmStmt, op: Operation) Er
     try requireConstraint(c, output, "=m");
     try requireConstraint(c, input, if (unary) "m" else "r");
     const ty = try c.ty(output.expr.qt(c.tree), output.expr);
-    if ((ty != .i32 and (unary or ty != .i64)) or try c.ty(input.expr.qt(c.tree), input.expr) != ty)
+    if ((ty != .i32 and (unary or op == .fenced_store32 or ty != .i64)) or try c.ty(input.expr.qt(c.tree), input.expr) != ty)
         return c.fail(n, "unsupported x86 atomic memory update operand width", .{});
     const bytes: u32 = if (ty == .i32) 4 else 8;
     if (!naturallyAligned(c, output.expr, bytes)) return c.fail(output.expr, "unsupported unaligned atomic memory update", .{});
@@ -151,6 +152,14 @@ fn memoryUpdate(c: anytype, n: N, asm_node: Tree.Node.AsmStmt, op: Operation) Er
         break :operand try c.b.intValue(.i32, 1);
     } else try Expr.value(c, input.expr);
     try memoryClobber(c);
+    if (op == .fenced_store32) {
+        // Plain aligned MOV followed by the actual locked zero-OR on the
+        // stack. Preserve both memory accesses and the compiler clobber.
+        _ = try c.w.storeAtomic(.@"volatile", operand, ptr, .system, .monotonic, .fromByteUnits(4));
+        const fn_ty = try c.b.fnType(.void, &.{}, .normal);
+        _ = try c.w.callAsm(.none, fn_ty, .{ .sideeffect = true }, try c.b.string("lock; orl $$0,(%rsp)"), try c.b.string("~{memory},~{dirflag},~{fpsr},~{flags}"), &.{}, "");
+        return;
+    }
     _ = try c.w.atomicrmw(.@"volatile", switch (op) {
         .increment32 => .add,
         .decrement32 => .sub,
