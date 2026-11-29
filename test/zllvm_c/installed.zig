@@ -407,7 +407,18 @@ fn checkSectionOptions(c: Case, clang: []const u8) !void {
         if (std.mem.find(u8, symbols.stdout, unused) != null) return error.UnusedDefinitionSurvivedGc;
     _ = try c.cc("sections-debug", &.{ "-g", "-ffunction-sections", "-fdata-sections", "units.c", "-o", "debug.o" }, true);
     _ = try c.run("sections-dwarf-verify", &.{ "/usr/bin/llvm-dwarfdump-22", "--verify", "debug.o" }, true);
-    _ = try c.run("debug-gc-link", &.{ clang, "--ld-path=/usr/bin/ld", "-Wl,--gc-sections", "-no-pie", "main.c", "debug.o", "-o", "debug-program" }, true);
+    _ = try c.run("compress-dwarf", &.{ "/usr/bin/objcopy", "--compress-debug-sections=zlib", "debug.o", "compressed.o" }, true);
+    const compressed = try c.run("compressed-sections", &.{ "/usr/bin/readelf", "-SW", "compressed.o" }, true);
+    var sections = std.mem.tokenizeScalar(u8, compressed.stdout, '\n');
+    while (sections.next()) |section| {
+        if (std.mem.find(u8, section, ".debug_info ") != null) {
+            try c.contains(section, " C ");
+            break;
+        }
+    } else return error.MissingDebugInfo;
+    _ = try c.run("partial-link", &.{ c.zig, "build-obj", "-target", "x86_64-linux-gnu", "-fno-lld", "compressed.o", "-femit-bin=partial.o" }, true);
+    _ = try c.run("partial-link-dwarf", &.{ "/usr/bin/llvm-dwarfdump-22", "--verify", "partial.o" }, true);
+    _ = try c.run("debug-gc-link", &.{ clang, "--ld-path=/usr/bin/ld", "-Wl,--gc-sections", "-no-pie", "main.c", "partial.o", "-o", "debug-program" }, true);
     _ = try c.run("debug-gc-run", &.{"./debug-program"}, true);
     const debug_symbols = try c.run("debug-symbols", &.{ "/usr/bin/nm", "--format=posix", "debug-program" }, true);
     var lines = std.mem.tokenizeScalar(u8, debug_symbols.stdout, '\n');

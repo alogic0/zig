@@ -1437,9 +1437,10 @@ pub fn initOutputSection(self: *Elf, args: struct {
         }
     };
     const flags = blk: {
-        var flags = args.flags;
+        // Atoms are written decompressed, including during a relocatable link.
+        var flags = args.flags & ~@as(u64, elf.SHF_COMPRESSED);
         if (!self.base.isRelocatable()) {
-            flags &= ~@as(u64, elf.SHF_COMPRESSED | elf.SHF_GROUP | elf.SHF_GNU_RETAIN);
+            flags &= ~@as(u64, elf.SHF_GROUP | elf.SHF_GNU_RETAIN);
         }
         break :blk switch (@"type") {
             elf.SHT_INIT_ARRAY, elf.SHT_FINI_ARRAY => flags | elf.SHF_WRITE,
