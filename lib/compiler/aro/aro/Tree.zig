@@ -3270,7 +3270,13 @@ pub fn isLvalExtra(tree: *const Tree, node: Node.Index, is_const: *bool) bool {
     switch (cur_node.get(tree)) {
         .imag_expr, .real_expr => |un| {
             if (!un.operand.qt(tree).is(tree.comp, .complex)) return false;
-            return tree.isLvalExtra(un.operand, is_const);
+            const lvalue = tree.isLvalExtra(un.operand, is_const);
+            const qt = switch (un.operand.get(tree)) {
+                .deref_expr => |d| d.operand.qt(tree).childType(tree.comp),
+                else => un.operand.qt(tree),
+            };
+            is_const.* = is_const.* or qt.qualifiedReal(tree.comp).@"const";
+            return lvalue;
         },
         .compound_literal_expr => |literal| {
             is_const.* = literal.qt.@"const";
