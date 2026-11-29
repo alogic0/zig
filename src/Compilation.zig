@@ -1765,14 +1765,32 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         const link_libc = options.config.link_libc;
 
+        var libc_installation = options.libc_installation;
+        const direct_c = options.config.c_tools != null;
+        const native_gnu = target.cpu.arch == .x86_64 and target.os.tag == .linux and target.abi == .gnu and
+            options.root_mod.resolved_target.is_native_os and options.root_mod.resolved_target.is_native_abi;
+        if (direct_c and link_libc and libc_installation == null and
+            (native_gnu or (options.sysroot != null and target.cpu.arch == .x86_64 and target.os.tag == .linux and target.abi == .gnu)))
+        {
+            const install = try arena.create(LibCInstallation);
+            if (@import("libs/host_glibc.zig").detect(arena, io, options.sysroot orelse "/", is_exe_or_dyn_lib)) |host| {
+                install.* = host;
+                libc_installation = install;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.LibCStdLibHeaderNotFound => if (is_exe_or_dyn_lib or options.sysroot != null)
+                    return diag.fail(.{ .find_native_libc = err }),
+                else => return diag.fail(.{ .find_native_libc = err }),
+            }
+        }
         const libc_dirs = std.zig.LibCDirs.detect(
             arena,
             io,
             .{ .root_dir = options.dirs.zig_lib },
             target,
-            options.root_mod.resolved_target.is_native_abi,
+            options.root_mod.resolved_target.is_native_abi and !direct_c,
             link_libc,
-            options.libc_installation,
+            libc_installation,
             options.environ_map,
         ) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
