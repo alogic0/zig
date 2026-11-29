@@ -48,6 +48,7 @@ diagnostics: *Diagnostics,
 /// Consume the checked tree before native code generation.
 emit_ir: ?*const fn (*Driver, Source, *const Tree) Compilation.Error!void = null,
 sanitize_undefined: bool = false,
+stack_protector_strong: bool = false,
 assembler_cpp: bool = false,
 
 inputs: std.ArrayList(Source) = .empty,
@@ -467,6 +468,10 @@ pub fn parseArgs(
                 d.comp.langopts.dollars_in_identifiers = false;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fsanitize=undefined")) {
                 d.sanitize_undefined = true;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fstack-protector-strong")) {
+                d.stack_protector_strong = true;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fno-stack-protector")) {
+                d.stack_protector_strong = false;
             } else if (mem.eql(u8, arg, "-g")) {
                 strip = false;
             } else if (mem.eql(u8, arg, "-g0")) {

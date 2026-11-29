@@ -26,6 +26,7 @@ pub fn lower(tree: *const Tree, builder: *Builder) Error!void {
 
 pub const Options = struct {
     sanitize_undefined: bool = false,
+    stack_protector_strong: bool = false,
     debug_lines: bool = false,
     source_path: []const u8 = "",
     compilation_dir: []const u8 = "",
@@ -195,6 +196,8 @@ const Context = struct {
     }
 
     fn localSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
+        if (c.options.stack_protector_strong and qt.is(c.tree.comp, .array))
+            return c.fail(n, "strong stack protection for automatic arrays is unsupported", .{});
         // Hoist the storage to entry so a goto can bypass its initialization
         // without also bypassing the address definition.
         const saved = c.w.cursor;

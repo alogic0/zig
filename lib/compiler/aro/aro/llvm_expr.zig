@@ -335,7 +335,12 @@ pub fn value(c: anytype, n: N) Error!B.Value {
             if (qt.is(c.tree.comp, .array) or qt.is(c.tree.comp, .func)) return ptr;
             return load(c, n, ptr);
         },
-        .addr_of_expr => |un| return addressMode(c, un.operand, true),
+        .addr_of_expr => |un| {
+            const ptr = try addressMode(c, un.operand, true);
+            if (c.options.stack_protector_strong and ptr.unwrap() == .instruction)
+                return c.fail(n, "strong stack protection for a computed or automatic object address is unsupported", .{});
+            return ptr;
+        },
         .cast => |cast| {
             const operand = cast.operand;
             const source = operand.qt(c.tree);

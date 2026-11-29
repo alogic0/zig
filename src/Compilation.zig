@@ -1278,6 +1278,7 @@ pub const cache_helpers = struct {
         hh.add(mod.strip);
         hh.add(mod.omit_frame_pointer);
         hh.add(mod.stack_check);
+        hh.add(mod.stack_protector);
         hh.add(mod.red_zone);
         hh.add(mod.sanitize_c);
         hh.add(mod.sanitize_thread);
@@ -5522,6 +5523,7 @@ fn compileAroObject(
     const cpu = try std.zig.serializeCpuAlloc(arena, target.cpu);
     try argv.append(try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
     try comp.addCommonCCArgs(arena, &argv, ext, dep_path, mod, .aro);
+    if (mod.stack_protector != 0) try argv.append("-fstack-protector-strong");
     if (mod.sanitize_c == .full) try argv.append("-fsanitize=undefined");
     try argv.appendSlice(comp.global_cc_argv);
     try argv.appendSlice(mod.cc_argv);

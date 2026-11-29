@@ -96,6 +96,15 @@ pub fn main(init: std.process.Init) !void {
     try c.write("labels.c", "int name(void) __asm__(\"label\"); int name(void){return 0;}\n");
     const label = try c.cc("asm-label", &.{ "-w", "labels.c", "-o", "labels.o" }, false);
     try c.contains(label.stderr, "asm label");
+    try c.write("guard.c", "extern void escape(char *); void guard(void){char local[24]; escape(local);}\n");
+    _ = try c.cc("guard-opt-out", &.{ "-fno-stack-protector", "guard.c", "-o", "guard.o" }, true);
+    const guard = try c.read("guard.o");
+    const protected = try c.cc("guard-default", &.{ "guard.c", "-o", "guard.o" }, false);
+    try c.contains(protected.stderr, "strong stack protection");
+    if (!std.mem.eql(u8, guard, try c.read("guard.o"))) return error.PreexistingObjectChanged;
+    try c.write("guard.c", "extern void escape(int *); void guard(int i){escape(&i);}\n");
+    const address = try c.cc("guard-address", &.{ "guard.c", "-o", "guard.o" }, false);
+    try c.contains(address.stderr, "strong stack protection");
     try checkCache(c, args[3]);
     std.debug.print("Installed stripped C object route passed\n", .{});
 }
