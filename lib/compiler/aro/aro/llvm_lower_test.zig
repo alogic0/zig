@@ -299,3 +299,26 @@ test "C nested type queries retain unevaluated operands and declaration alignmen
     try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 @called(") == null);
     try std.testing.expect(std.mem.find(u8, ir.written(), "define i32 @boundary(") != null);
 }
+
+test "C GNU header attributes preserve allocation declarations and machine-word types" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.ptrBitWidth() != 64) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\typedef int register_t __attribute__((__mode__(__word__)));
+        \\typedef unsigned int uword_t __attribute__((mode(word)));
+        \\_Static_assert(__builtin_types_compatible_p(register_t, long), "word rank");
+        \\_Static_assert(__builtin_types_compatible_p(uword_t, unsigned long), "unsigned word rank");
+        \\extern int probe(const char *) __attribute__((pure));
+        \\extern void *allocate(unsigned long, unsigned long) __attribute__((alloc_size(1,2)));
+        \\extern void *aligned(unsigned long, unsigned long) __attribute__((alloc_align(1),alloc_size(2)));
+        \\void *pick(register_t n) { return probe("x") ? allocate(1, n) : aligned(16, n); }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "@pick(i64 ", "@probe(", "@allocate(", "@aligned(" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+}

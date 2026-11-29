@@ -47,6 +47,9 @@ const Repr = struct {
         nothrow,
         leaf,
         malloc,
+        pure,
+        alloc_align,
+        alloc_size,
         weak,
         selectany,
         internal_linkage,
@@ -83,6 +86,7 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
         .leaf,
         .nothrow,
         .malloc,
+        .pure,
         .hot,
         .cold,
         .@"const",
@@ -180,6 +184,16 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             repr.data = @intCast(map.extra.items.len);
             try map.extra.appendSlice(gpa, &.{ attribute.tok, @backingInt(label.name.opt_ref) });
         },
+        .alloc_align => |arg| {
+            repr.tag = .alloc_align;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, arg.position });
+        },
+        .alloc_size => |args| {
+            repr.tag = .alloc_size;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, args.position_1, args.position_2 orelse 0 });
+        },
         .format => |format| {
             repr.tag = .format;
             repr.data = @intCast(map.extra.items.len);
@@ -212,6 +226,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .leaf,
         .nothrow,
         .malloc,
+        .pure,
         .hot,
         .cold,
         .@"const",
@@ -290,6 +305,15 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .asm_label => {
             res.tok = map.extra.items[repr.data];
             res.args = .{ .asm_label = .{ .name = .{ .opt_ref = @fromBackingInt(map.extra.items[repr.data + 1]) } } };
+        },
+        .alloc_align => {
+            res.tok = map.extra.items[repr.data];
+            res.args = .{ .alloc_align = .{ .position = map.extra.items[repr.data + 1] } };
+        },
+        .alloc_size => {
+            const args = map.extra.items[repr.data..][0..3];
+            res.tok = args[0];
+            res.args = .{ .alloc_size = .{ .position_1 = args[1], .position_2 = if (args[2] != 0) args[2] else null } };
         },
         .format => {
             const values = map.extra.items[repr.data..][0..4];

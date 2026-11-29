@@ -437,7 +437,7 @@ pub fn applyDeclAttrsExtra(
                     try wip.add(.{ .@"error" = msg });
                 },
                 .warn_unused_result => try wip.applyWarnUnusedResult(),
-                .leaf, .nothrow, .malloc => {
+                .leaf, .nothrow, .malloc, .pure => {
                     if (!p.comp.strict_object_attributes) {
                         try wip.err(.unimplemented, .{attr});
                         continue;
@@ -447,8 +447,40 @@ pub fn applyDeclAttrsExtra(
                         .leaf => .leaf,
                         .nothrow => .nothrow,
                         .malloc => .malloc,
+                        .pure => .pure,
                         else => unreachable,
                     });
+                },
+                .alloc_align, .alloc_size => {
+                    if (!p.comp.strict_object_attributes) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{.function})) continue;
+                    const is_size = gnu_attr == .alloc_size;
+                    if (try wip.argCountMinMax(1, if (is_size) 2 else 1)) continue;
+                    const func = wip.current.qt.getFunc(p.comp).?;
+                    if (!func.return_type.isPointer(p.comp)) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    var indices = [2]u32{0, 0};
+                    for (attr.args(wip), 0..) |operand, index| {
+                        const position = (try wip.arg(u32)) orelse break;
+                        if (position == 0 or position > func.params.len) {
+                            try wip.errTok(operand.node.tok(&p.tree), .param_out_of_bounds, .{ attr, index + 1 });
+                            break;
+                        }
+                        if (!func.params[position - 1].qt.isRealInt(p.comp)) {
+                            try wip.err(.unimplemented, .{attr});
+                            break;
+                        }
+                        indices[index] = position;
+                    } else {
+                        if (is_size) {
+                            try wip.add(.{ .alloc_size = .{ .position_1 = indices[0], .position_2 = if (attr.args_len == 2) indices[1] else null } });
+                        } else try wip.add(.{ .alloc_align = .{ .position = indices[0] } });
+                    }
                 },
                 .format => {
                     if (!p.comp.strict_object_attributes) {
@@ -1062,6 +1094,25 @@ pub fn applyTypeAttrs(wip: *Wip, p: *Parser, qt: QualType) !QualType {
 
         switch (attr.name) {
             .gnu => |gnu_attr| switch (gnu_attr) {
+                .mode => if (p.comp.strict_object_attributes) {
+                    attr.used_as_type_attr = true;
+                    if (try wip.argCount(1)) continue;
+                    const operand = attr.args(wip)[0].node.get(&p.tree);
+                    const original = wip.current.qt;
+                    if (operand != .identifier_arg or original.get(p.comp, .int) == null or
+                        p.comp.target.cpu.arch != .x86_64 or p.comp.target.os.tag != .linux)
+                    {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    const spelling = Attribute.normalize(p.tree.tokSlice(operand.identifier_arg.identifier_tok));
+                    if (!std.mem.eql(u8, spelling, "word") or p.comp.target.cTypeBitSize(.long) != 64) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    const word: QualType = if (original.signedness(p.comp) == .signed) .long else .ulong;
+                    wip.current.qt = word.withQualifiers(original);
+                },
                 .vector_size => {
                     try wip.applyVectorSize();
                     attr.used_as_type_attr = true;
