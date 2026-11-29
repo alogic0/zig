@@ -726,3 +726,24 @@ test "C non-prototype calls retain promotions and fixed weak aliases" {
         try std.testing.expectEqualStrings("", ir.written());
     }
 }
+
+test "C long double complex preserves its memory stride and both x87 return lanes" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(
+        \\typedef _Complex long double complex_t;
+        \\extern complex_t exchange(complex_t, int);
+        \\complex_t value(complex_t x, long n) {
+        \\    __real__ x = (long double)n;
+        \\    return exchange(x, (int)__imag__ x);
+        \\}
+    , &diagnostics.writer, &ir.writer, .{ .strict_fp = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "{ x86_fp80, x86_fp80 }", "getelementptr", "i64 16", "constrained.sitofp.f80.i64", "constrained.fptosi.i32.f80" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+}
