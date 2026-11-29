@@ -208,6 +208,22 @@ pub const QualType = packed struct(u32) {
         };
     }
 
+    /// Project the element of a complex lvalue with qualifiers carried by the
+    /// complex object itself, including qualifiers at intermediate typedefs.
+    pub fn qualifiedReal(qt: QualType, comp: *const Compilation) QualType {
+        var current = qt;
+        var result = qt.toReal(comp);
+        while (true) {
+            result.@"const" = result.@"const" or current.@"const";
+            result.@"volatile" = result.@"volatile" or current.@"volatile";
+            switch (current.type(comp)) {
+                .typeof => |t| current = t.base,
+                .typedef => |t| current = t.base,
+                else => return result,
+            }
+        }
+    }
+
     pub fn @"type"(qt: QualType, comp: *const Compilation) Type {
         switch (qt._index) {
             .invalid => unreachable,

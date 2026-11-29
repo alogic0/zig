@@ -9409,7 +9409,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 },
             }
             // convert _Complex T to T
-            operand.qt = operand.qt.toReal(p.comp).withQualifiers(operand.qt.base(p.comp).qt);
+            operand.qt = operand.qt.qualifiedReal(p.comp);
             try operand.un(p, .imag_expr, tok);
             return operand;
         },
@@ -9424,7 +9424,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 try p.err(real_tok, .invalid_real, .{operand.qt});
             }
             // convert _Complex T to T
-            operand.qt = operand.qt.toReal(p.comp).withQualifiers(operand.qt.base(p.comp).qt);
+            operand.qt = operand.qt.qualifiedReal(p.comp);
             operand.val = try operand.val.realPart(p.comp);
             try operand.un(p, .real_expr, tok);
             return operand;

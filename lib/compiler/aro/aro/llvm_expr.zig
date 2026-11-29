@@ -114,7 +114,7 @@ fn lvalueType(c: anytype, origin: N) QualType {
     // storage must still honor the pointed-to qualifiers, including volatile.
     return switch (origin.get(c.tree)) {
         .deref_expr => |un| un.operand.qt(c.tree).childType(c.tree.comp),
-        .real_expr, .imag_expr => |un| origin.qt(c.tree).withQualifiers(lvalueType(c, lvalueOrigin(c, un.operand)).base(c.tree.comp).qt),
+        .real_expr, .imag_expr => |un| lvalueType(c, lvalueOrigin(c, un.operand)).qualifiedReal(c.tree.comp),
         else => origin.qt(c.tree),
     };
 }
@@ -131,6 +131,8 @@ pub fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
             return Sanitize.booleanLoad(c, n, byte, qt);
         }
     }
+    if (access == .@"volatile" and (origin.get(c.tree) == .imag_expr or origin.get(c.tree) == .real_expr) and qt.is(c.tree.comp, .float))
+        return Complex.component(c, n, qt, ptr, false, access);
     if (qt.is(c.tree.comp, .complex))
         return Complex.make(c, n, qt, try Complex.read(c, n, qt, ptr, access));
     if (Abi.storedAggregate(qt, c.tree.comp)) return Abi.spill(c, n, qt, ptr);
@@ -143,6 +145,12 @@ pub fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C store", .{});
     const access = volatileAccess(qt, c);
     if (c.options.sanitize_undefined) try checkAccess(c, origin, qt, ptr, access, true);
+    if (access == .@"volatile" and (origin.get(c.tree) == .imag_expr or origin.get(c.tree) == .real_expr) and qt.is(c.tree.comp, .float)) {
+        const scalar_ty = try c.ty(qt, n);
+        const bits = try c.w.cast(.bitcast, val, try c.b.intType(scalar_ty.scalarBits(c.b)), "");
+        _ = try c.w.store(access, bits, ptr, .fromByteUnits(qt.alignof(c.tree.comp)));
+        return;
+    }
     if (qt.is(c.tree.comp, .complex))
         return Complex.write(c, n, qt, ptr, try Complex.read(c, n, qt, val, .normal), access);
     if (Abi.storedAggregate(qt, c.tree.comp)) return Abi.copy(c, n, qt, ptr, val);

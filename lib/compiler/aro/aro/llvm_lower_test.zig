@@ -489,12 +489,15 @@ test "C complex keeps both components across conversions, volatile accesses and 
         \\int truth(Z z) { _Bool b = z; return b && (_Bool)z; }
         \\Z add(Z z, double real) { return z + real; }
         \\Z exchange(volatile Z *p, Z replacement) { Z old = *p; *p = replacement; return old; }
+        \\double one_lane(volatile Z *p){ __real__ *p=1.0; return __imag__ *p; }
         \\Z exhausted(double a,double b,double c,double d,double e,double f,double g,Z z) { return z; }
     , &diagnostics.writer, &ir.writer);
     try std.testing.expectEqualStrings("", diagnostics.written());
     for ([_][]const u8{ "fcmp une double", "byval([2 x double])", "store volatile i64", "load volatile i64" }) |needle|
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ir.written(), "fadd double"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ir.written(), "load volatile i64"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ir.written(), "store volatile i64"));
 }
 
 test "fixed C type queries select a conditional arm without losing evaluated effects" {
