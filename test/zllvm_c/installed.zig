@@ -103,7 +103,8 @@ pub fn main(init: std.process.Init) !void {
     try c.contains(cold, "/z_llvm\"");
     try c.contains(cold, "--passes=verify");
     const expected = try c.read("month.o");
-    _ = try c.cc("provider-failure", &.{ "--zllvm-object-provider", "/usr/bin/false", args[2], "-o", "month.o" }, false);
+    const failed = try c.cc("provider-failure", &.{ "--zllvm-object-provider", "/usr/bin/false", args[2], "-o", "month.o" }, false);
+    try c.contains(failed.stderr, try c.arena.print("object emitter for '{s}' exited", .{args[2]}));
     if (!std.mem.eql(u8, expected, try c.read("month.o"))) return error.PreexistingObjectChanged;
     try c.write("exports.c", "int spare(int i){return i+3;} __attribute__((visibility(\"hidden\"))) int secret(int x){return x;} extern int ext(int); int calls(int x){return ext(x);}\n");
     _ = try c.cc("exports", &.{ "-target", "x86_64-linux-gnu", "exports.c", "-o", "exports.o" }, true);
@@ -252,8 +253,18 @@ fn checkOptimized(c: Case, month: []const u8, clang: []const u8) !void {
         try checkAnswer(c, clang, try c.arena.print("{s}-policy", .{passes}), if (index == 0) 3 else 2);
     }
     try c.write("round.c", "double f(double a,double b){return a+b;}\n");
-    const rounding = try c.cc("strict-rounding", &.{ "-O3", "-frounding-math", "round.c", "-o", "round.o" }, false);
-    try c.contains(rounding.stderr, "floating-point environment");
+    _ = try c.cc("strict-rounding", &.{ "-O3", "-frounding-math", "round.c", "-o", "round.o" }, true);
+    try c.write("round-caller.c",
+        \\#include <fenv.h>
+        \\double f(double, double);
+        \\int main(void) {
+        \\    if (fesetround(FE_UPWARD) || f(1., 0x1p-53) != 0x1.0000000000001p0) return 1;
+        \\    if (fesetround(FE_DOWNWARD) || f(1., 0x1p-53) != 1.) return 2;
+        \\    return 0;
+        \\}
+    );
+    _ = try c.run("strict-rounding-link", &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "round-caller.c", "round.o", "-lm", "-o", "round" }, true);
+    _ = try c.run("strict-rounding-exec", &.{"./round"}, true);
     _ = try c.cc("unsupported-level", &.{ "-O4", "policy.c", "-o", "unsupported.o" }, false);
 }
 

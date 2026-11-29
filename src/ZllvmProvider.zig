@@ -106,14 +106,14 @@ pub fn emit(
     defer cwd.deleteFile(io, opt_path) catch {};
     {
         defer optimized.close(io);
-        try run(provider, comp, arena, "optimizer", &optimize_args, raw_path, optimized);
+        try run(provider, comp, arena, "optimizer", comp.root_name, &optimize_args, raw_path, optimized);
     }
     if (emit_ir) |path| {
         cwd.copyFile(opt_path, cwd, path, io, .{}) catch |err|
             return diags.fail("unable to emit optimized IR '{s}': {t}", .{ path, err });
     }
 
-    try provider.emitRaw(comp, arena, &emit_args, opt_path, object_path);
+    try provider.emitRaw(comp, arena, comp.root_name, &emit_args, opt_path, object_path);
 }
 
 const c_emit_args = emit_args[0 .. emit_args.len - 1].* ++ [_][]const u8{"--noexecstack"};
@@ -173,7 +173,7 @@ pub const CRequirements = struct {
     }
 };
 
-pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool, optimization: COptimization, requirements: CRequirements) link.Error!void {
+pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, source_path: []const u8, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool, optimization: COptimization, requirements: CRequirements) link.Error!void {
     var flags: std.ArrayList([]const u8) = .empty;
     try flags.appendSlice(arena, &c_emit_args);
     try flags.append(arena, optimization.passFlag());
@@ -183,16 +183,16 @@ pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, r
     if (requirements.stack_guards) try flags.append(arena, "--stack-guards");
     if (requirements.function_sections) try flags.append(arena, "--function-sections");
     if (requirements.data_sections) try flags.append(arena, "--data-sections");
-    try provider.emitRaw(comp, arena, flags.items, raw_path, object_path);
+    try provider.emitRaw(comp, arena, source_path, flags.items, raw_path, object_path);
 }
 
-fn emitRaw(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, flags: []const []const u8, raw_path: []const u8, object_path: []const u8) link.Error!void {
+fn emitRaw(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, source_name: []const u8, flags: []const []const u8, raw_path: []const u8, object_path: []const u8) link.Error!void {
     const io = comp.io;
     const diags = &comp.link_diags;
     var object = Io.Dir.cwd().createFileAtomic(io, object_path, .{ .replace = true }) catch |err|
         return diags.fail("unable to create z_llvm object '{s}': {t}", .{ object_path, err });
     defer object.deinit(io);
-    try run(provider, comp, arena, "object emitter", flags, raw_path, object.file);
+    try run(provider, comp, arena, "object emitter", source_name, flags, raw_path, object.file);
     object.replace(io) catch |err|
         return diags.fail("unable to publish z_llvm object '{s}': {t}", .{ object_path, err });
 }
@@ -202,6 +202,7 @@ fn run(
     comp: *Compilation,
     arena: std.mem.Allocator,
     stage: []const u8,
+    source_name: []const u8,
     flags: []const []const u8,
     input: []const u8,
     output: Io.File,
@@ -229,7 +230,7 @@ fn run(
     const term = child.wait(io) catch |err|
         return diags.fail("unable to wait for z_llvm {s}: {t}", .{ stage, err });
     switch (term) {
-        .exited => |code| if (code != 0) return diags.fail("z_llvm {s} for '{s}' exited {d}: {s}", .{ stage, comp.root_name, code, diagnostic }),
-        else => return diags.fail("z_llvm {s} for '{s}' terminated {any}: {s}", .{ stage, comp.root_name, term, diagnostic }),
+        .exited => |code| if (code != 0) return diags.fail("z_llvm {s} for '{s}' exited {d}: {s}", .{ stage, source_name, code, diagnostic }),
+        else => return diags.fail("z_llvm {s} for '{s}' terminated {any}: {s}", .{ stage, source_name, term, diagnostic }),
     }
 }

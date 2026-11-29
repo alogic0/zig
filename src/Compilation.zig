@@ -5573,7 +5573,7 @@ fn compileAroObject(
         return comp.failCObj(c_object, "unexpected response from the SDK C frontend", .{});
     const output = if (requirements.gnu_assembly) try std.fmt.allocPrint(arena, "{s}.s", .{object_path}) else object_path;
     defer if (requirements.gnu_assembly) Io.Dir.cwd().deleteFile(comp.io, output) catch {};
-    tools.emitter.emitC(comp, arena, raw_path, output, target, debug_lines, optimization, requirements) catch |err| switch (err) {
+    tools.emitter.emitC(comp, arena, source.src_path, raw_path, output, target, debug_lines, optimization, requirements) catch |err| switch (err) {
         error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
         else => |e| return e,
     };
