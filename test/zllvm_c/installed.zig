@@ -280,11 +280,12 @@ fn checkSysVAbi(c: Case, clang: []const u8, mode: []const u8) !void {
     inline for (.{ "abi-main.c", "abi-callers.c", "abi-callees.c", "abi-sysv.h" }) |name|
         try c.write(name, @embedFile("abi/" ++ name));
     const register_pair_only = std.mem.eql(u8, mode, "default-registers");
-    const plain = register_pair_only or std.mem.eql(u8, mode, "default");
+    const original_default = std.mem.eql(u8, mode, "default-original");
+    const plain = original_default or register_pair_only or std.mem.eql(u8, mode, "default");
     var flags: std.ArrayList([]const u8) = .empty;
     try flags.append(c.arena, "-c");
     if (plain) {
-        try flags.append(c.arena, "-DSDK_C_DEFAULT_ABI");
+        if (!original_default) try flags.append(c.arena, "-DSDK_C_DEFAULT_ABI");
         if (register_pair_only) try flags.append(c.arena, "-DSDK_C_REGISTER_PAIR_ONLY");
     } else {
         if (!std.mem.eql(u8, mode, "-O0") and !std.mem.eql(u8, mode, "-O3") and !std.mem.eql(u8, mode, "-Os"))
@@ -298,6 +299,7 @@ fn checkSysVAbi(c: Case, clang: []const u8, mode: []const u8) !void {
         const peer = try c.arena.print("ref-{s}.o", .{role});
         var ref: std.ArrayList([]const u8) = .empty;
         try ref.append(c.arena, clang);
+        if (original_default) try ref.append(c.arena, "-fsanitize=undefined");
         try ref.appendSlice(c.arena, flags.items);
         try ref.appendSlice(c.arena, &.{ source, "-o", peer });
         _ = try c.run(peer, ref.items, true);
@@ -309,6 +311,34 @@ fn checkSysVAbi(c: Case, clang: []const u8, mode: []const u8) !void {
         _ = try c.run(out, &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "-fsanitize=undefined", "main.o", object, peer, "-o", out }, true);
         const native = try c.run(try c.arena.print("{s}-run", .{role}), &.{try c.arena.print("./{s}", .{out})}, true);
         if (native.stderr.len != 0 or native.stdout.len != 0) return error.UnexpectedProgramOutput;
+    }
+    if (original_default) try checkRecoverableFloatCast(c, clang);
+}
+
+fn checkRecoverableFloatCast(c: Case, clang: []const u8) !void {
+    const elf = try c.run("default-callee-relocations", &.{ "/usr/bin/readelf", "-Wr", "callees.o" }, true);
+    try c.contains(elf.stdout, "__ubsan_handle_float_cast_overflow ");
+    try c.contains(elf.stdout, "__stack_chk_fail");
+    try c.write("range.c",
+        \\#include "abi-sysv.h"
+        \\int main(void) {
+        \\    (void)exhausted(0, 0, 0, 0, 0, 0, (struct mixed){0, 1e300});
+        \\    return 0;
+        \\}
+    );
+    try c.env.put("UBSAN_OPTIONS", "halt_on_error=0:print_stacktrace=0");
+    var reference: ?[]const u8 = null;
+    for ([_][]const u8{ "ref-callees.o", "callees.o" }) |object| {
+        _ = try c.run(try c.arena.print("range-link-{s}", .{object}), &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "-fsanitize=undefined", "range.c", object, "-o", "range" }, true);
+        const run = try c.run(try c.arena.print("range-run-{s}", .{object}), &.{"./range"}, true);
+        if (run.stdout.len != 0 or std.mem.count(u8, run.stderr, "runtime error: ") != 1) return error.UnexpectedRangeDiagnostic;
+        try c.contains(run.stderr, "abi-callees.c:");
+        const start = std.mem.find(u8, run.stderr, "runtime error: ").?;
+        const message = std.mem.sliceTo(run.stderr[start..], '\n');
+        try c.contains(message, "outside the range");
+        if (reference) |expected| {
+            if (!std.mem.eql(u8, message, expected)) return error.RangeDiagnosticsDiffer;
+        } else reference = message;
     }
 }
 
