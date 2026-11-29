@@ -437,6 +437,17 @@ pub fn applyDeclAttrsExtra(
                     try wip.add(.{ .@"error" = msg });
                 },
                 .warn_unused_result => try wip.applyWarnUnusedResult(),
+                .may_alias => {
+                    if (!p.comp.strict_object_attributes or wip.current.node() != .typedef) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.argCount(0)) continue;
+                    // The direct LLVM frontend emits every access without TBAA.
+                    // Retain the attribute on its typedef so future access metadata
+                    // can distinguish this GNU aliasing contract.
+                    try wip.add(.may_alias);
+                },
                 .leaf, .nothrow, .malloc, .pure => {
                     if (!p.comp.strict_object_attributes) {
                         try wip.err(.unimplemented, .{attr});
