@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
     defer comp.deinit();
     comp.strict_object_attributes = true;
     comp.code_gen_options.emit_llvm_aliases = true;
+    comp.code_gen_options.emit_llvm_used = true;
     var driver: aro.Driver = .{
         .comp = &comp,
         .diagnostics = &diagnostics,
