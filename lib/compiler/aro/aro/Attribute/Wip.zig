@@ -448,6 +448,14 @@ pub fn applyDeclAttrsExtra(
                     // can distinguish this GNU aliasing contract.
                     try wip.add(.may_alias);
                 },
+                .@"noinline" => {
+                    if (!p.comp.strict_object_attributes) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{.function}) or try wip.argCount(0)) continue;
+                    try wip.add(.@"noinline");
+                },
                 .leaf, .nothrow, .malloc, .pure => {
                     if (!p.comp.strict_object_attributes) {
                         try wip.err(.unimplemented, .{attr});
@@ -684,6 +692,7 @@ fn inherit(wip: *Wip, p: *Parser, decl: Tree.Node.Index) !void {
             .warning,
             .visibility,
             .noreturn,
+            .@"noinline",
             .cleanup,
             .always_inline,
             .gnu_inline,

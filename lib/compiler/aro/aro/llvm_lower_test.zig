@@ -585,3 +585,18 @@ test "GNU atomic assembly refuses mismatched constraints before publishing IR" {
     try std.testing.expect(std.mem.find(u8, diagnostics.written(), "expected 0") != null);
     try std.testing.expectEqual(@as(usize, 0), ir.written().len);
 }
+
+test "C GNU noinline survives prototypes and remains scoped to its function" {
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\static int kept(int) __attribute__((__noinline__));
+        \\static int kept(int x) { return x + 1; }
+        \\int caller(int x) { return kept(x); }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expect(std.mem.find(u8, ir.written(), "noinline") != null);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 @kept(") != null);
+}

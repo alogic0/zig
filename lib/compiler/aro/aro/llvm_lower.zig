@@ -184,7 +184,7 @@ const Context = struct {
     // used or constructor), including attributes on an earlier prototype.
     fn onlyAdvisoryAttrs(c: *const Context, n: Node.Index) bool {
         for (c.tree.attr_map.attrs(n)) |ref| switch (c.tree.attr_map.get(ref).args) {
-            .unused, .deprecated, .warn_unused_result => {},
+            .unused, .deprecated, .warn_unused_result, .@"noinline" => {},
             else => return false,
         };
         return true;
@@ -246,21 +246,25 @@ const Context = struct {
         // A later extern declaration inherits internal linkage from a visible static one.
         const g = idx.ptr(c.b).global;
         var no_return = c.tree.attr_map.hasAttribute(n, .noreturn);
+        var no_inline = c.tree.attr_map.hasAttribute(n, .@"noinline");
         for (idx.getAttributes(c.b).func(c.b).slice(c.b)) |attr| {
             if (attr.getKind(c.b) == .noreturn) no_return = true;
+            if (attr.getKind(c.b) == .@"noinline") no_inline = true;
         }
         if (c.file_declarations.get(c.tree.tokSlice(f.name_tok))) |decls| {
             for (decls.items) |decl| {
                 const proto = decl.get(c.tree).function;
                 no_return = no_return or c.tree.attr_map.hasAttribute(decl, .noreturn);
+                no_inline = no_inline or c.tree.attr_map.hasAttribute(decl, .@"noinline");
                 try Globals.applySymbolAttrs(c, decl, g, proto.static, f.body != null);
             }
         }
         try Globals.applySymbolAttrs(c, n, g, f.static or g.ptrConst(c.b).linkage == .internal, f.body != null);
-        if (no_return or c.options.strict_fp) {
+        if (no_return or no_inline or c.options.strict_fp) {
             var attrs = try signature.attrs.toWip(c.b);
             defer attrs.deinit(c.b);
             if (no_return) try attrs.addFnAttr(.noreturn, c.b);
+            if (no_inline) try attrs.addFnAttr(.@"noinline", c.b);
             if (c.options.strict_fp) try attrs.addFnAttr(.strictfp, c.b);
             idx.setAttributes(try attrs.finish(c.b), c.b);
         } else idx.setAttributes(signature.attrs, c.b);
