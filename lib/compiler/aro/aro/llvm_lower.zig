@@ -458,17 +458,38 @@ const Context = struct {
         }
     }
 
+    fn subobjectType(qt: QualType, access: Builder.MemoryAccessKind) QualType {
+        var result = qt;
+        result.@"volatile" = result.@"volatile" or access == .@"volatile";
+        return result;
+    }
+
     pub fn initialize(c: *Context, slot: Builder.Value, qt: QualType, n: Node.Index) Error!void {
         const comp = c.tree.comp;
         const node = n.get(c.tree);
-        const access: Builder.MemoryAccessKind = if (qt.base(comp).qt.@"volatile") .@"volatile" else .normal;
+        const access: Builder.MemoryAccessKind = if (qt.@"volatile" or qt.base(comp).qt.@"volatile") .@"volatile" else .normal;
         const alignment = Builder.Alignment.fromByteUnits(qt.alignof(comp));
         if (qt.getRecord(comp)) |r| {
-            if (node == .struct_init_expr) {
+            if (qt.is(comp, .@"union") and (node == .union_init_expr or node == .default_init_expr)) {
+                var initialized: u64 = 0;
+                if (node == .union_init_expr) {
+                    const init = node.union_init_expr;
+                    if (init.initializer) |child| {
+                        const field = r.fields[init.field_index];
+                        try c.initialize(slot, subobjectType(field.qt, access), child);
+                        initialized = field.qt.sizeof(comp);
+                    }
+                }
+                const size = qt.sizeof(comp);
+                if (initialized < size) {
+                    const tail = if (initialized == 0) slot else try c.w.gep(.normal, .i8, slot, &.{try c.b.intValue(.i64, initialized)}, "");
+                    _ = try c.w.callMemSet(tail, if (initialized == 0) alignment else .fromByteUnits(1), try c.b.intValue(.i8, 0), try c.b.intValue(.i64, size - initialized), access, false);
+                }
+            } else if (node == .struct_init_expr) {
                 if (r.fields.len != node.struct_init_expr.items.len) return c.fail(n, "invalid C struct initializer", .{});
-                for (r.fields, node.struct_init_expr.items) |field, item| try c.initialize(try Abi.memberAt(c, slot, field), field.qt, item);
+                for (r.fields, node.struct_init_expr.items) |field, item| try c.initialize(try Abi.memberAt(c, slot, field), subobjectType(field.qt, access), item);
             } else if (node == .default_init_expr) {
-                for (r.fields) |field| try c.initialize(try Abi.memberAt(c, slot, field), field.qt, n);
+                for (r.fields) |field| try c.initialize(try Abi.memberAt(c, slot, field), subobjectType(field.qt, access), n);
             } else try Abi.copy(c, n, qt, slot, try Expr.value(c, n));
             return;
         }
@@ -492,7 +513,7 @@ const Context = struct {
                         const size = try c.b.intValue(.i64, len * array.elem.sizeof(comp));
                         _ = try c.w.callMemSet(ptr, elem_align, try c.b.intValue(.i8, 0), size, elem_access, false);
                     }
-                } else try c.initialize(ptr, array.elem, item);
+                } else try c.initialize(ptr, subobjectType(array.elem, access), item);
                 index += len;
             }
             if (index != count) return c.fail(n, "incomplete local C array initializer", .{});

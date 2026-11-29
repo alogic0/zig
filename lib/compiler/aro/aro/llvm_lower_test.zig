@@ -404,3 +404,21 @@ test "file-scope assembly preserves declaration order and an explicitly used sta
     try std.testing.expect(std.mem.find(u8, text, "define internal i32 @retained(") != null);
     try std.testing.expect(std.mem.find(u8, text, "define internal i32 @unreferenced(") == null);
 }
+
+test "C SysV union initializers and overlapping integer and SSE members" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\union Bits { unsigned long bits; double value; };
+        \\union Bits identity(union Bits b) { return b; }
+        \\unsigned long vol(unsigned x) { volatile union Bits b = {.bits = x}; return b.bits; }
+        \\unsigned long raw(double d) { return ((union Bits){.value = d}).bits; }
+        \\const union Bits c = {.value = -1.25};
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "define i64 @identity(i64", "define i64 @raw(double", "@c = constant { i64 }", "store volatile i64" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+}

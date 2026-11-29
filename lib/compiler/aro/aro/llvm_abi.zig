@@ -14,9 +14,34 @@ const Sanitize = @import("llvm_sanitize.zig");
 
 pub fn recordType(c: anytype, qt: QT, n: N) Error!B.Type {
     const comp = c.tree.comp;
-    const r = qt.get(comp, .@"struct") orelse return c.fail(n, "unsupported C union layout", .{});
+    const r = qt.getRecord(comp).?;
     const layout = r.layout orelse return c.fail(n, "incomplete C record layout", .{});
     if (layout.size_bits == 0) return c.fail(n, "unsupported empty C record", .{});
+    if (qt.is(comp, .@"union")) {
+        var carrier: QT = .invalid;
+        var alignment: u64 = 0;
+        var carrier_size: u64 = 0;
+        var max_size: u64 = 0;
+        for (r.fields) |f| {
+            if (f.bit_width != .null or f.layout.offset_bits != 0) return c.fail(n, "unsupported C union bit-field layout", .{});
+            const size = f.qt.sizeofOrNull(comp) orelse return c.fail(n, "incomplete C union member", .{});
+            const member_align = f.qt.alignof(comp);
+            if (member_align > alignment or (member_align == alignment and size > carrier_size)) {
+                carrier = f.qt;
+                carrier_size = size;
+                alignment = member_align;
+            }
+            max_size = @max(max_size, size);
+        }
+        const size = layout.size_bits / 8;
+        if (alignment == 0 or alignment != qt.alignof(comp) or std.mem.alignForward(u64, max_size, alignment) != size)
+            return c.fail(n, "unsupported packed or over-aligned C union", .{});
+        // One naturally aligned member and trailing bytes give the union its
+        // exact size/stride when it is nested in another record or an array.
+        const head = if (carrier.is(comp, .bool)) .i8 else try c.ty(carrier, n);
+        if (carrier_size == size) return c.b.structType(.normal, &.{head});
+        return c.b.structType(.normal, &.{ head, try c.b.arrayType(size - carrier_size, .i8) });
+    }
     const fields = try comp.gpa.alloc(B.Type, r.fields.len);
     defer comp.gpa.free(fields);
     var pos: u64 = 0;
@@ -47,7 +72,7 @@ const Registers = struct { gp: usize = 0, sse: usize = 0 };
 fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!void {
     const comp = c.tree.comp;
     switch (qt.base(comp).type) {
-        .@"struct" => |record| for (record.fields) |f| {
+        .@"struct", .@"union" => |record| for (record.fields) |f| {
             try countLeaves(c, n, f.qt, pos + @as(usize, @intCast(f.layout.offset_bits / 8)), classes);
         },
         .array => |arr| {
@@ -194,7 +219,7 @@ fn at(c: anytype, ptr: B.Value, offset: usize) Error!B.Value {
 }
 
 pub fn copy(c: anytype, n: N, qt: QT, dest: B.Value, src: B.Value) Error!void {
-    if (qt.base(c.tree.comp).qt.@"volatile") return c.fail(n, "unsupported volatile C record copy", .{});
+    if (qt.@"volatile" or qt.base(c.tree.comp).qt.@"volatile") return c.fail(n, "unsupported volatile C record copy", .{});
     const len: usize = @intCast(qt.sizeof(c.tree.comp));
     if (len > 32) {
         const alignment = B.Alignment.fromByteUnits(qt.alignof(c.tree.comp));
@@ -286,9 +311,14 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, f: Func) Error!B.Value {
     const callee = try Expr.value(c, node.callee);
     for (node.args, 0..) |arg, i| {
         const qt = if (i < f.params.len) f.params[i].qt else arg.qt(c.tree);
-        if (i >= f.params.len and qt.getRecord(comp) != null)
-            return c.fail(arg, "unsupported anonymous aggregate in variadic C call", .{});
-        const s = try shape(c, qt, arg, &regs);
+        const fixed_shape = try shape(c, qt, arg, &regs);
+        const s = if (i >= f.params.len and qt.getRecord(comp) != null) blk: {
+            // A single register-class eightbyte also uses scalar stack passing
+            // once its register bank is exhausted.
+            const anonymous = if (fixed_shape.kind == .memory) try shape(c, qt, arg, null) else fixed_shape;
+            if (anonymous.kind != .registers or anonymous.count != 1) return c.fail(arg, "unsupported multi-eightbyte variadic C aggregate", .{});
+            break :blk anonymous;
+        } else fixed_shape;
         const val = try Expr.value(c, arg);
         switch (s.kind) {
             .scalar => {
@@ -335,6 +365,16 @@ pub fn builtin(c: anytype, n: N, b: Tree.Node.BuiltinCall) Error!B.Value {
     const name = c.tree.tokSlice(b.builtin_tok);
     if (std.mem.eql(u8, name, "__builtin_va_arg")) {
         if (b.args.len != 1) return c.fail(n, "invalid C va_arg operands", .{});
+        if (b.qt.getRecord(c.tree.comp) != null) {
+            const s = try shape(c, b.qt, n, null);
+            if (s.kind != .registers or s.count != 1 or
+                (s.lanes[0] != .i64 and s.lanes[0] != .i32 and s.lanes[0] != .double))
+                return c.fail(n, "unsupported C va_arg record class", .{});
+            const v = try c.w.vaArg(try Expr.value(c, b.args[0]), s.lanes[0], "");
+            const tmp = try c.tempSlot(n, b.qt);
+            try writeLanes(c, tmp, &.{v});
+            return tmp;
+        }
         const ty = try c.ty(b.qt, n);
         if ((!ty.isInteger(c.b) or ty.scalarBits(c.b) < 32 or ty.scalarBits(c.b) > 64) and !ty.isPointer(c.b) and ty != .double)
             return c.fail(n, "unsupported C va_arg result type", .{});

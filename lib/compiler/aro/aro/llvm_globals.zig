@@ -147,6 +147,42 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
     const node = n.get(c.tree);
     switch (node) {
         .default_init_expr => return c.b.zeroInitConst(ty),
+        .union_init_expr => |init| {
+            const r = qt.get(comp, .@"union") orelse return c.fail(n, "invalid C union initializer", .{});
+            const item = init.initializer orelse return c.b.zeroInitConst(ty);
+            const field = r.fields[init.field_index].qt;
+            const storage = ty.structFields(c.b);
+            const head_ty = storage[0];
+            const tail_ty = if (storage.len == 2) storage[1] else Builder.Type.void;
+            const val = try initializer(c, item, field);
+            if (val.isZeroInit(c.b)) return c.b.zeroInitConst(ty);
+            const head = if (val.typeOf(c.b) == head_ty) val else blk: {
+                // Reinterpret an alternate scalar member into the chosen storage
+                // on this little-endian target. Preserve negative integer and FP
+                // bit patterns and clear any bytes following a shorter member.
+                const value = c.tree.value_map.get(item) orelse return c.fail(item, "unsupported alternate C union initializer", .{});
+                const bits: u64 = if (field.is(comp, .bool)) @intFromBool(value.toBool(comp)) else if (value.is(.int, comp)) int: {
+                    const raw = value.toInt(u64, comp) orelse @as(u64, @bitCast(value.toInt(i64, comp) orelse return c.fail(item, "unsupported wide C union initializer", .{})));
+                    const width = field.sizeof(comp) * 8;
+                    if (width > 64) return c.fail(item, "unsupported wide C union initializer", .{});
+                    break :int if (width == 64) raw else raw & ((@as(u64, 1) << @intCast(width)) - 1);
+                } else if (val.typeOf(c.b) == .float)
+                    @as(u32, @bitCast(value.toFloat(f32, comp)))
+                else if (val.typeOf(c.b) == .double)
+                    @bitCast(value.toFloat(f64, comp))
+                else
+                    return c.fail(item, "unsupported alternate C union initializer", .{});
+                if (head_ty.isInteger(c.b) and head_ty.scalarBits(c.b) >= field.sizeof(comp) * 8)
+                    break :blk try c.b.intConst(head_ty, bits);
+                if (head_ty == .float and field.sizeof(comp) <= 4)
+                    break :blk try c.b.floatConst(@bitCast(@as(u32, @truncate(bits))));
+                if (head_ty == .double and field.sizeof(comp) <= 8)
+                    break :blk try c.b.doubleConst(@bitCast(bits));
+                return c.fail(item, "unsupported alternate C union storage", .{});
+            };
+            if (tail_ty == .void) return c.b.structConst(ty, &.{head});
+            return c.b.structConst(ty, &.{ head, try c.b.zeroInitConst(tail_ty) });
+        },
         .struct_init_expr => |init| {
             const r = qt.get(comp, .@"struct") orelse return c.fail(n, "invalid C struct initializer", .{});
             if (init.items.len != r.fields.len) return c.fail(n, "invalid C struct initializer length", .{});
