@@ -36,6 +36,8 @@ pub const CTools = struct {
         hash.addBytes("--dwarf-lines");
         hash.addBytes("--gnu-assembly");
         hash.addBytes("--stack-guards");
+        hash.addBytes("--function-sections");
+        hash.addBytes("--data-sections");
     }
 };
 
@@ -148,6 +150,8 @@ pub const COptimization = enum {
 pub const CRequirements = struct {
     gnu_assembly: bool = false,
     stack_guards: bool = false,
+    function_sections: bool = false,
+    data_sections: bool = false,
 
     pub fn fromFrontendReply(reply: []const u8) ?CRequirements {
         var result: CRequirements = .{};
@@ -157,6 +161,10 @@ pub const CRequirements = struct {
                 result.gnu_assembly = true;
             } else if (std.mem.eql(u8, line, "stack-guards")) {
                 result.stack_guards = true;
+            } else if (std.mem.eql(u8, line, "function-sections")) {
+                result.function_sections = true;
+            } else if (std.mem.eql(u8, line, "data-sections")) {
+                result.data_sections = true;
             } else return null;
         }
         return result;
@@ -171,6 +179,8 @@ pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, r
     if (debug_lines) try flags.append(arena, "--dwarf-lines");
     if (requirements.gnu_assembly) try flags.append(arena, "--gnu-assembly");
     if (requirements.stack_guards) try flags.append(arena, "--stack-guards");
+    if (requirements.function_sections) try flags.append(arena, "--function-sections");
+    if (requirements.data_sections) try flags.append(arena, "--data-sections");
     try provider.emitRaw(comp, arena, flags.items, raw_path, object_path);
 }
 

@@ -67,6 +67,8 @@ pub fn main(init: std.process.Init) !void {
         return checkDefaults(c, args[2], args[3], args[6]);
     if (args.len == 7 and std.mem.eql(u8, args[5], "gnu"))
         return checkGnuLink(c);
+    if (args.len == 7 and std.mem.eql(u8, args[5], "sections"))
+        return checkSectionOptions(c, args[3]);
     if (args.len == 7 and std.mem.eql(u8, args[5], "optimized"))
         return checkOptimized(c, args[2], args[3]);
     if (args.len == 7 and std.mem.eql(u8, args[5], "abi"))
@@ -365,6 +367,33 @@ fn checkGnuLink(c: Case) !void {
     const failed = try c.tracedCC("gnu-missing-libc", &.{}, &.{ "--sysroot=empty-sysroot", "hello.c", "-o", "missing" }, false);
     try c.contains(failed.stderr, "libc");
     if (Io.Dir.cwd().access(c.io, "missing", .{})) |_| return error.OutputFromMissingSysroot else |e| if (e != error.FileNotFound) return e;
+}
+
+fn checkSectionOptions(c: Case, clang: []const u8) !void {
+    try c.write("units.c",
+        \\extern int missing;
+        \\int live_data = 40, spare_data = 7;
+        \\int answer(void) { return live_data + 2; }
+        \\int spare(void) { return spare_data + missing; }
+    );
+    try c.write("main.c", "int answer(void); int main(void) {return answer() != 42;}\n");
+    for ([_]bool{ false, true, false, true }, [_]bool{ false, false, true, true }) |functions, data| {
+        const name = try c.arena.print("sections-{d}-{d}", .{ @intFromBool(functions), @intFromBool(data) });
+        const flags = [_][]const u8{ if (functions) "-ffunction-sections" else "-fno-function-sections", if (data) "-fdata-sections" else "-fno-data-sections", "units.c", "-o", "unit.o" };
+        _ = try c.cc(name, &flags, true);
+        const elf = try c.run(try c.arena.print("{s}-elf", .{name}), &.{ "/usr/bin/readelf", "-SW", "unit.o" }, true);
+        for ([_][]const u8{ ".text.answer ", ".text.spare " }) |section|
+            if ((std.mem.find(u8, elf.stdout, section) != null) != functions) return error.WrongFunctionSections;
+        for ([_][]const u8{ ".data.live_data ", ".data.spare_data " }) |section|
+            if ((std.mem.find(u8, elf.stdout, section) != null) != data) return error.WrongDataSections;
+    }
+    _ = try c.run("gc-link", &.{ clang, "--ld-path=/usr/bin/ld", "-Wl,--gc-sections", "-no-pie", "main.c", "unit.o", "-o", "program" }, true);
+    _ = try c.run("gc-run", &.{"./program"}, true);
+    const symbols = try c.run("gc-symbols", &.{ "/usr/bin/nm", "-g", "program" }, true);
+    try c.contains(symbols.stdout, " answer\n");
+    try c.contains(symbols.stdout, " live_data\n");
+    for ([_][]const u8{ " spare\n", " spare_data\n", " missing\n" }) |unused|
+        if (std.mem.find(u8, symbols.stdout, unused) != null) return error.UnusedDefinitionSurvivedGc;
 }
 
 fn checkAssembly(c: Case, clang: []const u8, libc: []const u8, list_path: []const u8) !void {

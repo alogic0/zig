@@ -485,6 +485,10 @@ pub fn parseArgs(
                 // This route emits no type-based alias metadata. Its object
                 // provider installs the requested stack note by default.
                 continue;
+            } else if (d.emit_ir != null and (mem.eql(u8, arg, "-ffunction-sections") or mem.eql(u8, arg, "-fno-function-sections"))) {
+                d.comp.code_gen_options.func_sections = mem.eql(u8, arg, "-ffunction-sections");
+            } else if (d.emit_ir != null and (mem.eql(u8, arg, "-fdata-sections") or mem.eql(u8, arg, "-fno-data-sections"))) {
+                d.comp.code_gen_options.data_sections = mem.eql(u8, arg, "-fdata-sections");
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fstack-protector-strong")) {
                 d.stack_protection = .strong;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fstack-protector-all")) {

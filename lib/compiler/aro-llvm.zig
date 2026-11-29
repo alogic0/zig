@@ -66,6 +66,11 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     const path = d.output_name.?;
     builder.printToFilePath(d.comp.io, d.comp.cwd, path) catch |err|
         return d.fatal("unable to write C LLVM IR '{s}': {s}", .{ path, @errorName(err) });
+    const stdout = std.Io.File.stdout();
+    if (d.comp.code_gen_options.func_sections)
+        stdout.writeStreamingAll(d.comp.io, "function-sections\n") catch |err| return d.fatal("reporting function sections: {s}", .{@errorName(err)});
+    if (d.comp.code_gen_options.data_sections)
+        stdout.writeStreamingAll(d.comp.io, "data-sections\n") catch |err| return d.fatal("reporting data sections: {s}", .{@errorName(err)});
     if (builder.module_asm.items.len != 0) {
         std.Io.File.stdout().writeStreamingAll(d.comp.io, "gnu-assembly\n") catch |err|
             return d.fatal("unable to report file-scope assembly: {s}", .{@errorName(err)});

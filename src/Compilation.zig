@@ -3420,7 +3420,11 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
     man.hash.add(comp.config.use_llvm);
     man.hash.add(comp.config.use_lib_llvm);
     if (comp.config.zllvm_provider) |provider| provider.addToCacheHash(&man.hash);
-    if (comp.config.c_tools) |tools| tools.addToCacheHash(&man.hash);
+    if (comp.config.c_tools) |tools| {
+        tools.addToCacheHash(&man.hash);
+        man.hash.add(comp.function_sections);
+        man.hash.add(comp.data_sections);
+    }
     man.hash.add(comp.config.use_lld);
     man.hash.add(comp.config.use_new_linker);
     man.hash.add(comp.config.is_test);
@@ -5539,8 +5543,6 @@ fn compileAroObject(
     };
     if (comp.config.lto != .none or mod.fuzz or mod.sanitize_thread or comp.config.san_cov_trace_pc_guard)
         return comp.failCObj(c_object, "unsupported instrumentation or LTO for the direct C frontend", .{});
-    if (comp.function_sections or comp.data_sections)
-        return comp.failCObj(c_object, "per-definition sections are unsupported by the direct C frontend", .{});
     if (!mod.red_zone or (mod.omit_frame_pointer and optimization == .none) or mod.patchable_function_entry != 0 or mod.code_model != .default)
         return comp.failCObj(c_object, "unsupported x86-64 code generation options for direct C emission", .{});
     if (comp.disable_c_depfile)
@@ -5554,6 +5556,8 @@ fn compileAroObject(
     const cpu = try std.zig.serializeCpuAlloc(arena, target.cpu);
     try argv.append(try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
     try comp.addCommonCCArgs(arena, &argv, ext, dep_path, mod, .aro);
+    if (comp.function_sections) try argv.append("-ffunction-sections");
+    if (comp.data_sections) try argv.append("-fdata-sections");
     if (mod.no_builtin) try argv.append("-fno-builtin");
     if (mod.stack_protector != 0) try argv.append("-fstack-protector-strong");
     if (mod.sanitize_c == .full) try argv.append("-fsanitize=undefined");
