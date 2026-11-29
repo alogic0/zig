@@ -143,19 +143,53 @@ fn readOnly(qt: QualType, comp: *const Compilation) bool {
 }
 
 pub fn stringAddress(c: anytype, n: Node) Error!Builder.Constant {
-    const comp = c.tree.comp;
     const literal = n.get(c.tree).string_literal_expr;
-    if (literal.qt.childType(comp).sizeof(comp) != 1)
-        return c.fail(n, "unsupported wide string literal", .{});
-    const contents = c.tree.value_map.get(n) orelse return c.fail(n, "missing string initializer", .{});
     const name = try c.b.strtabStringFmt(".c.string.{d}", .{@backingInt(n)});
     if (c.b.getGlobal(name)) |existing| return existing.toConst();
-    const init = try c.b.stringConst(try c.b.string(contents.toBytes(comp)));
+    const init = try initializer(c, n, literal.qt);
     const obj = try c.b.addVariable(name, init.typeOf(c.b), .default);
     obj.ptr(c.b).global.setLinkage(.private, c.b);
     obj.setMutability(.constant, c.b);
     try obj.setInitializer(init, c.b);
     return obj.toConst(c.b);
+}
+
+fn stringArray(c: anytype, n: Node, ty: Builder.Type, len: usize) Error!Builder.Constant {
+    const comp = c.tree.comp;
+    const literal = c.tree.value_map.get(n) orelse return c.fail(n, "missing C string initializer", .{});
+    if (!literal.is(.bytes, comp)) return c.fail(n, "invalid C string initializer", .{});
+    const bytes = literal.toBytes(comp);
+    const elem = ty.childType(c.b);
+    const width: usize = switch (elem) {
+        .i8 => 1,
+        .i16 => 2,
+        .i32 => 4,
+        else => return c.fail(n, "unsupported C string element type", .{}),
+    };
+    if (bytes.len % width != 0) return c.fail(n, "incomplete C string code unit", .{});
+    const count = bytes.len / width;
+    // C permits an exactly sized array to omit the final terminator.
+    if (count > len and (count - len != 1 or !std.mem.allEqual(u8, bytes[len * width ..], 0)))
+        return c.fail(n, "C string exceeds its destination array", .{});
+    if (width == 1) {
+        if (len == count) return c.b.stringConst(try c.b.string(bytes));
+        const padded = try comp.gpa.alloc(u8, len);
+        defer comp.gpa.free(padded);
+        const copied = @min(count, len);
+        @memcpy(padded[0..copied], bytes[0..copied]);
+        @memset(padded[copied..], 0);
+        return c.b.stringConst(try c.b.string(padded));
+    }
+    const elements = try comp.gpa.alloc(Builder.Constant, len);
+    defer comp.gpa.free(elements);
+    for (elements, 0..) |*unit, i| {
+        const value: u32 = if (i >= count) 0 else if (width == 2)
+            std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)
+        else
+            std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little);
+        unit.* = try c.b.intConst(elem, value);
+    }
+    return c.b.arrayConst(ty, elements);
 }
 
 fn stringBase(tree: *const Tree, n: Node) ?Node {
@@ -317,21 +351,7 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
                 .fixed, .static => |length| std.math.cast(usize, length) orelse return error.OutOfMemory,
                 else => return c.fail(n, "C array requires a constant bound", .{}),
             };
-            if (node == .string_literal_expr) {
-                const literal = c.tree.value_map.get(n) orelse return c.fail(n, "missing C string initializer", .{});
-                if (!literal.is(.bytes, comp) or array.elem.sizeof(comp) != 1)
-                    return c.fail(n, "unsupported C string element type", .{});
-                const bytes = literal.toBytes(comp);
-                // C permits omission of the final NUL in an exactly sized array.
-                if (bytes.len > len and (bytes.len - len != 1 or bytes[len] != 0))
-                    return c.fail(n, "C string exceeds its destination array", .{});
-                const data = try comp.gpa.alloc(u8, len);
-                defer comp.gpa.free(data);
-                const count = @min(len, bytes.len);
-                @memcpy(data[0..count], bytes[0..count]);
-                @memset(data[count..], 0);
-                return c.b.stringConst(try c.b.string(data));
-            }
+            if (node == .string_literal_expr) return stringArray(c, n, ty, len);
             const elements = try comp.gpa.alloc(Builder.Constant, len);
             defer comp.gpa.free(elements);
             var offset: usize = 0;
