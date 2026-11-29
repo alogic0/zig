@@ -55,6 +55,7 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     try aro.llvm_lower.lowerWithOptions(tree, &builder, .{
         .sanitize_undefined = d.sanitize_undefined,
         .stack_protector_strong = d.stack_protector_strong,
+        .emit_required_stack_guards = true,
         .strict_fp = d.strict_fp,
         .debug_lines = debug_lines,
         .source_path = source.path,
@@ -67,5 +68,16 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     if (builder.module_asm.items.len != 0) {
         std.Io.File.stdout().writeStreamingAll(d.comp.io, "gnu-assembly\n") catch |err|
             return d.fatal("unable to report file-scope assembly: {s}", .{@errorName(err)});
+    }
+    for (builder.functions.items) |function| {
+        const attributes = function.attributes.func(&builder);
+        if (attributes == .none) continue;
+        for (attributes.slice(&builder)) |attr| {
+            if (attr.getKind(&builder) == .sspreq) {
+                std.Io.File.stdout().writeStreamingAll(d.comp.io, "stack-guards\n") catch |err|
+                    return d.fatal("unable to report required C stack guards: {s}", .{@errorName(err)});
+                return;
+            }
+        }
     }
 }

@@ -5565,16 +5565,15 @@ fn compileAroObject(
     try argv.append(if (debug_lines) "-g" else "-g0");
     try argv.appendSlice(&.{ "-o", raw_path, source.src_path });
     const reply = try comp.runCObjectTool(arena, c_object, argv.items);
-    const has_module_asm = mem.eql(u8, reply, "gnu-assembly\n");
-    if (reply.len != 0 and !has_module_asm)
+    const requirements = Config.ZllvmProvider.CRequirements.fromFrontendReply(reply) orelse
         return comp.failCObj(c_object, "unexpected response from the SDK C frontend", .{});
-    const output = if (has_module_asm) try std.fmt.allocPrint(arena, "{s}.s", .{object_path}) else object_path;
-    defer if (has_module_asm) Io.Dir.cwd().deleteFile(comp.io, output) catch {};
-    tools.emitter.emitC(comp, arena, raw_path, output, target, debug_lines, optimization, has_module_asm) catch |err| switch (err) {
+    const output = if (requirements.gnu_assembly) try std.fmt.allocPrint(arena, "{s}.s", .{object_path}) else object_path;
+    defer if (requirements.gnu_assembly) Io.Dir.cwd().deleteFile(comp.io, output) catch {};
+    tools.emitter.emitC(comp, arena, raw_path, output, target, debug_lines, optimization, requirements) catch |err| switch (err) {
         error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
         else => |e| return e,
     };
-    if (has_module_asm) {
+    if (requirements.gnu_assembly) {
         const gas = tools.assembler orelse return comp.failCObj(c_object, "file-scope C assembly requires SDK bin/as", .{});
         const deps = try std.fmt.allocPrint(arena, "{s}.as.d", .{object_path});
         defer Io.Dir.cwd().deleteFile(comp.io, deps) catch {};
