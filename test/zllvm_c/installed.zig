@@ -138,6 +138,12 @@ pub fn main(init: std.process.Init) !void {
     try c.contains(address.stdout, "__stack_chk_fail");
     try c.write("guard.c", "extern int global; int *g(void){return &global;} int *sub(int *p,int i){ return &p[i]; }\n");
     _ = try c.cc("guard-pointer-value", &.{ "guard.c", "-o", "guard.o" }, true);
+    _ = try c.cc("guard-every-definition", &.{ "-fno-stack-protector", "-fstack-protector-all", "guard.c", "-o", "all.o" }, true);
+    const all = try c.run("guard-all-relocations", &.{ "/usr/bin/readelf", "-rW", "all.o" }, true);
+    if (std.mem.count(u8, all.stdout, "__stack_chk_fail") != 2) return error.ExpectedTwoGuardedFunctions;
+    _ = try c.cc("guard-last-opt-out", &.{ "-fstack-protector-all", "-fno-stack-protector", "guard.c", "-o", "none.o" }, true);
+    const none = try c.run("guard-none-relocations", &.{ "/usr/bin/readelf", "-rW", "none.o" }, true);
+    if (std.mem.find(u8, none.stdout, "__stack_chk_fail") != null) return error.UnwantedStackGuard;
     try checkCache(c, args[3]);
     std.debug.print("Installed stripped C object route passed\n", .{});
 }

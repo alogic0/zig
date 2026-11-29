@@ -54,7 +54,8 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     defer builder.deinit();
     try aro.llvm_lower.lowerWithOptions(tree, &builder, .{
         .sanitize_undefined = d.sanitize_undefined,
-        .stack_protector_strong = d.stack_protector_strong,
+        .stack_protector_strong = d.stack_protection == .strong,
+        .stack_protector_all = d.stack_protection == .all,
         .emit_required_stack_guards = true,
         .strict_fp = d.strict_fp,
         .debug_lines = debug_lines,

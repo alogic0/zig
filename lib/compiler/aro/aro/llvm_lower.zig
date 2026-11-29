@@ -28,6 +28,7 @@ pub fn lower(tree: *const Tree, builder: *Builder) Error!void {
 pub const Options = struct {
     sanitize_undefined: bool = false,
     stack_protector_strong: bool = false,
+    stack_protector_all: bool = false,
     emit_required_stack_guards: bool = false,
     strict_fp: bool = false,
     debug_lines: bool = false,
@@ -264,6 +265,7 @@ const Context = struct {
         var wip = try Wip.init(c.b, .{ .function = idx, .strip = !c.options.debug_lines });
         defer wip.deinit();
         c.w = &wip;
+        if (c.options.stack_protector_all) try c.requireStackGuard(n, "all function definitions");
         c.labels.clearRetainingCapacity();
         c.enter(try wip.block(0, "entry"));
         if (c.options.debug_lines) try Debug.function(c, n, idx);

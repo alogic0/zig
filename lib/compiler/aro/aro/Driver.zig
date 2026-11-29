@@ -48,7 +48,7 @@ diagnostics: *Diagnostics,
 /// Consume the checked tree before native code generation.
 emit_ir: ?*const fn (*Driver, Source, *const Tree) Compilation.Error!void = null,
 sanitize_undefined: bool = false,
-stack_protector_strong: bool = false,
+stack_protection: enum { none, strong, all } = .none,
 strict_fp: bool = false,
 assembler_cpp: bool = false,
 
@@ -486,9 +486,11 @@ pub fn parseArgs(
                 // provider installs the requested stack note by default.
                 continue;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fstack-protector-strong")) {
-                d.stack_protector_strong = true;
+                d.stack_protection = .strong;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fstack-protector-all")) {
+                d.stack_protection = .all;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fno-stack-protector")) {
-                d.stack_protector_strong = false;
+                d.stack_protection = .none;
             } else if (mem.eql(u8, arg, "-g")) {
                 strip = false;
             } else if (mem.eql(u8, arg, "-g0")) {

@@ -971,6 +971,7 @@ fn buildOutputType(
     var linker_enable_new_dtags: ?bool = null;
     var disable_c_depfile = false;
     var c_emitter_override: ?[]const u8 = null;
+    var cc_stack_protection: ?[]const u8 = null;
     var requested_c_opt: ?[]const u8 = null;
     var requested_c_strip: ?bool = null;
     var linker_sort_section: ?link.File.Lld.Elf.SortSection = null;
@@ -2186,11 +2187,15 @@ fn buildOutputType(
                     .stack_check => mod_opts.stack_check = true,
                     .no_stack_check => mod_opts.stack_check = false,
                     .stack_protector => {
+                        cc_stack_protection = it.other_args[0];
                         if (mod_opts.stack_protector == null) {
                             mod_opts.stack_protector = Compilation.default_stack_protector_buffer_size;
                         }
                     },
-                    .no_stack_protector => mod_opts.stack_protector = 0,
+                    .no_stack_protector => {
+                        cc_stack_protection = it.other_args[0];
+                        mod_opts.stack_protector = 0;
+                    },
                     // The way these unwind table options are processed in GCC and Clang is crazy
                     // convoluted, and we also don't know the target triple here, so this is all
                     // best-effort.
@@ -3096,9 +3101,17 @@ fn buildOutputType(
                 }
             }
 
-            if (requested_c_strip) |strip| {
-                if (c_emitter_override != null or create_module.opts.use_clang == false or !build_options.have_llvm)
-                    mod_opts.strip = strip;
+            if (c_emitter_override != null or create_module.opts.use_clang == false or
+                (!build_options.have_llvm and create_module.opts.use_clang != true))
+            {
+                if (requested_c_strip) |strip| mod_opts.strip = strip;
+                if (cc_stack_protection) |flag| {
+                    mod_opts.stack_protector = if (mem.eql(u8, flag, "-fno-stack-protector"))
+                        0
+                    else
+                        Compilation.default_stack_protector_buffer_size;
+                    if (mem.eql(u8, flag, "-fstack-protector-all")) try cc_argv.append(arena, flag);
+                }
             }
             if (mod_opts.sanitize_c) |wsc| {
                 if (wsc != .off and mod_opts.optimize_mode == .fast) {
