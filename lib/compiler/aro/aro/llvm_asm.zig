@@ -108,6 +108,22 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
         flag.* = true;
     }
     const default_clobbers = "~{dirflag},~{fpsr},~{flags}";
+    if (template.len == 0 and memory and asm_node.outputs.len == 1 and asm_node.inputs.len == 0) {
+        const out = asm_node.outputs[0];
+        if (!std.mem.eql(u8, try literal(c, out.constraint), "+r"))
+            return c.fail(out.constraint, "empty read/write register asm requires a +r output", .{});
+        const qt = out.expr.qt(c.tree);
+        const ty = try c.ty(qt, out.expr);
+        if (!ty.isPointer(c.b) and !(ty == .i64 and qt.isInt(c.tree.comp)))
+            return c.fail(out.expr, "empty read/write register asm requires a pointer or 64-bit integer", .{});
+        const slot = try Expr.address(c, out.expr);
+        const incoming = try Expr.load(c, out.expr, slot);
+        const word = if (ty.isPointer(c.b)) try c.w.cast(.ptrtoint, incoming, .i64, "") else incoming;
+        const function_ty = try c.b.fnType(.i64, &.{.i64}, .normal);
+        const result = try c.w.callAsm(.none, function_ty, .{ .sideeffect = true }, try c.b.string(""), try c.b.string("=r,0,~{memory}," ++ default_clobbers), &.{word}, "");
+        const value = if (ty.isPointer(c.b)) try c.w.cast(.inttoptr, result, ty, "") else result;
+        return Expr.store(c, out.expr, slot, value);
+    }
     if (!is_syscall) {
         if (asm_node.outputs.len != 0 or asm_node.inputs.len != 0)
             return c.fail(n, "GNU asm {s} with operands is unsupported", .{if (is_hlt) "hlt" else "barrier or pause"});
