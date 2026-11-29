@@ -73,10 +73,11 @@ pub fn runtime(c: anytype, n: N, qt: QT, a: Lanes, b: Lanes, divide: bool) Error
     const name = switch (elem) {
         .float => if (divide) "__divsc3" else "__mulsc3",
         .double => if (divide) "__divdc3" else "__muldc3",
+        .x86_fp80 => if (divide) "__divxc3" else "__mulxc3",
         else => return c.fail(n, "unsupported complex runtime precision", .{}),
     };
     const sym = try c.b.strtabString(name);
-    const result_ty: B.Type = if (elem == .float) .double else try c.b.structType(.normal, &.{ .double, .double });
+    const result_ty: B.Type = if (elem == .float) .double else try c.b.structType(.normal, &.{ elem, elem });
     const signature = try c.b.fnType(result_ty, &.{ elem, elem, elem, elem }, .normal);
     const function = if (c.b.getGlobal(sym)) |existing| blk: {
         if (existing.ptrConst(c.b).kind != .function or existing.typeOf(c.b) != signature)

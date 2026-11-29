@@ -75,6 +75,16 @@ const Shape = struct {
 };
 const Registers = struct { gp: usize = 0, sse: usize = 0 };
 
+fn complexX87(qt: QT, comp: *const @import("Compilation.zig")) bool {
+    const elem = qt.get(comp, .complex) orelse return false;
+    const fp = elem.get(comp, .float) orelse return false;
+    return fp.bits(comp) == 80;
+}
+
+fn laneOffset(ty: B.Type, index: usize) usize {
+    return index * (if (ty == .x86_fp80) @as(usize, 16) else 8);
+}
+
 fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!void {
     const comp = c.tree.comp;
     switch (qt.base(comp).type) {
@@ -136,6 +146,11 @@ fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
         return .{ .kind = .scalar };
     }
     _ = try c.ty(qt, n);
+    // COMPLEX_X87 returns real in ST(0), imaginary in ST(1). As arguments,
+    // two scalar x87 slots match the 32-byte, 16-aligned memory parameter;
+    // neither component consumes a GP or SSE register.
+    if (complexX87(qt, comp))
+        return .{ .kind = .registers, .count = 2, .lanes = .{ .x86_fp80, .x86_fp80 } };
     if (qt.getRecord(comp)) |record| {
         const fields = record.fields;
         if (fields.len > 0 and Bits.flexible(c, fields[fields.len - 1].qt)) return c.fail(n, "unsupported by-value C ABI for flexible array record", .{});
@@ -317,7 +332,7 @@ pub fn spill(c: anytype, n: N, qt: QT, ptr: B.Value) Error!B.Value {
 }
 
 fn writeLanes(c: anytype, slot: B.Value, values: []const B.Value) Error!void {
-    for (values, 0..) |v, i| _ = try c.w.store(.normal, v, try at(c, slot, i * 8), .fromByteUnits(1));
+    for (values, 0..) |v, i| _ = try c.w.store(.normal, v, try at(c, slot, laneOffset(v.typeOfWip(c.w), i)), .fromByteUnits(1));
 }
 
 pub fn parameters(c: anytype, f: Func, n: N) Error!void {
@@ -361,7 +376,7 @@ pub fn ret(c: anytype, n: N, qt: QT, src: B.Value) Error!void {
         },
         .registers => {
             var vals: [2]B.Value = undefined;
-            for (0..s.count) |i| vals[i] = try c.w.load(.normal, s.lanes[i], try at(c, src, i * 8), .fromByteUnits(1), "");
+            for (0..s.count) |i| vals[i] = try c.w.load(.normal, s.lanes[i], try at(c, src, laneOffset(s.lanes[i], i)), .fromByteUnits(1), "");
             const value = if (s.count == 1) vals[0] else try c.w.buildAggregate(try c.b.structType(.normal, s.lanes[0..s.count]), vals[0..s.count], "");
             _ = try c.w.ret(value);
         },
@@ -399,7 +414,7 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, original: Func) Error!B.Valu
             // A single register-class eightbyte also uses scalar stack passing
             // once its register bank is exhausted.
             const anonymous = if (fixed_shape.kind == .memory) try shape(c, qt, arg, null) else fixed_shape;
-            if (anonymous.kind != .registers or anonymous.count != 1) return c.fail(arg, "unsupported multi-eightbyte variadic C aggregate", .{});
+            if (!complexX87(qt, comp) and (anonymous.kind != .registers or anonymous.count != 1)) return c.fail(arg, "unsupported multi-eightbyte variadic C aggregate", .{});
             break :blk anonymous;
         } else fixed_shape;
         const val = try Expr.value(c, arg);
@@ -409,7 +424,7 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, original: Func) Error!B.Valu
                 try args.append(comp.gpa, val);
             },
             .memory => try args.append(comp.gpa, val),
-            .registers => for (0..s.count) |j| try args.append(comp.gpa, try c.w.load(.normal, s.lanes[j], try at(c, val, j * 8), .fromByteUnits(1), "")),
+            .registers => for (0..s.count) |j| try args.append(comp.gpa, try c.w.load(.normal, s.lanes[j], try at(c, val, laneOffset(s.lanes[j], j)), .fromByteUnits(1), "")),
         }
     }
     const result = try c.w.call(.normal, .ccc, sig.attrs, sig.ty, callee, args.items, "");
@@ -449,6 +464,18 @@ pub fn builtin(c: anytype, n: N, b: Tree.Node.BuiltinCall) Error!B.Value {
     const name = c.tree.tokSlice(b.builtin_tok);
     if (std.mem.eql(u8, name, "__builtin_va_arg")) {
         if (b.args.len != 1) return c.fail(n, "invalid C va_arg operands", .{});
+        if (complexX87(b.qt, c.tree.comp)) {
+            // In the SysV va_list tag, overflow_arg_area is the pointer at
+            // offset eight. COMPLEX_X87 is always taken from this area.
+            const overflow = try at(c, try Expr.value(c, b.args[0]), 8);
+            const ptr = try c.w.load(.normal, .ptr, overflow, .fromByteUnits(8), "");
+            const addr = try c.w.cast(.ptrtoint, ptr, .i64, "");
+            const rounded = try c.w.bin(.add, addr, try c.b.intValue(.i64, 15), "");
+            const base = try c.w.bin(.@"and", rounded, try c.b.intValue(.i64, @as(i64, -16)), "");
+            const slot = try c.w.cast(.inttoptr, base, .ptr, "");
+            _ = try c.w.store(.normal, try at(c, slot, 32), overflow, .fromByteUnits(8));
+            return spill(c, n, b.qt, slot);
+        }
         if (b.qt.getRecord(c.tree.comp) != null) {
             const s = try shape(c, b.qt, n, null);
             if (s.kind != .registers or s.count != 1 or

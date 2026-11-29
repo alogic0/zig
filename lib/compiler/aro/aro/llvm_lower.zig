@@ -206,7 +206,7 @@ const Context = struct {
             .bool => .i1,
             .complex => |element| blk: {
                 const fp = element.get(c.tree.comp, .float) orelse return c.fail(n, "unsupported complex C element type", .{});
-                if (fp != .float and fp != .double) return c.fail(n, "unsupported complex C element type", .{});
+                if (fp != .float and fp != .double and fp.bits(c.tree.comp) != 80) return c.fail(n, "unsupported complex C element type", .{});
                 break :blk try c.b.arrayType(2, try c.ty(element, n));
             },
             .int => |i| c.b.intType(i.bits(c.tree.comp)),
