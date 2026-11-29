@@ -394,6 +394,22 @@ fn checkSectionOptions(c: Case, clang: []const u8) !void {
     try c.contains(symbols.stdout, " live_data\n");
     for ([_][]const u8{ " spare\n", " spare_data\n", " missing\n" }) |unused|
         if (std.mem.find(u8, symbols.stdout, unused) != null) return error.UnusedDefinitionSurvivedGc;
+    _ = try c.cc("sections-debug", &.{ "-g", "-ffunction-sections", "-fdata-sections", "units.c", "-o", "debug.o" }, true);
+    _ = try c.run("sections-dwarf-verify", &.{ "/usr/bin/llvm-dwarfdump-22", "--verify", "debug.o" }, true);
+    _ = try c.run("debug-gc-link", &.{ clang, "--ld-path=/usr/bin/ld", "-Wl,--gc-sections", "-no-pie", "main.c", "debug.o", "-o", "debug-program" }, true);
+    _ = try c.run("debug-gc-run", &.{"./debug-program"}, true);
+    const debug_symbols = try c.run("debug-symbols", &.{ "/usr/bin/nm", "--format=posix", "debug-program" }, true);
+    var lines = std.mem.tokenizeScalar(u8, debug_symbols.stdout, '\n');
+    while (lines.next()) |entry| {
+        var cols = std.mem.tokenizeScalar(u8, entry, ' ');
+        if (!std.mem.eql(u8, cols.next() orelse continue, "answer")) continue;
+        _ = cols.next() orelse return error.MissingSymbolType;
+        const addr = cols.next() orelse return error.MissingFunctionAddress;
+        const source = try c.run("debug-source", &.{ "/usr/bin/addr2line", "-e", "debug-program", addr }, true);
+        try c.contains(source.stdout, "units.c:3");
+        return;
+    }
+    return error.MissingFunctionAddress;
 }
 
 fn checkAssembly(c: Case, clang: []const u8, libc: []const u8, list_path: []const u8) !void {

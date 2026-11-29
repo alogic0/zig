@@ -5578,7 +5578,7 @@ fn compileAroObject(
         else => |e| return e,
     };
     if (requirements.gnu_assembly) {
-        const gas = tools.assembler orelse return comp.failCObj(c_object, "file-scope C assembly requires SDK bin/as", .{});
+        const gas = tools.assembler orelse return comp.failCObj(c_object, "C assembly or per-definition sections require SDK bin/as", .{});
         const deps = try std.fmt.allocPrint(arena, "{s}.as.d", .{object_path});
         defer Io.Dir.cwd().deleteFile(comp.io, deps) catch {};
         // object_path is the driver's unique temporary product. updateCObject

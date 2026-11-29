@@ -167,6 +167,8 @@ pub const CRequirements = struct {
                 result.data_sections = true;
             } else return null;
         }
+        // GNU as materializes separate sections and their relocation tables.
+        result.gnu_assembly = result.gnu_assembly or result.function_sections or result.data_sections;
         return result;
     }
 };
