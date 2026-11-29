@@ -70,6 +70,8 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
         return c.fail(n, "unsupported asm goto", .{});
     if (asm_node.quals.@"inline") return c.fail(n, "unsupported asm inline qualifier", .{});
     const template = std.mem.trim(u8, try literal(c, asm_node.asm_str), " \t\r\n");
+    const numeric = @import("llvm_numeric_asm.zig");
+    if (numeric.parse(template)) |op| return numeric.lower(c, n, asm_node, op);
     const atomic = @import("llvm_atomic_asm.zig");
     if (atomic.parse(template)) |op| return atomic.lower(c, n, asm_node, op);
     if (readsThreadPointer(template)) {
