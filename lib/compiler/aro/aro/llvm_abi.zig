@@ -219,7 +219,7 @@ fn effectiveFunction(c: anytype, original: Func, n: N) Error!Func {
             };
             var found = decl.qt.get(comp, .func).?;
             if (!original.return_type.eql(found.return_type, comp)) return c.fail(n, "incompatible non-prototype C function return type", .{});
-            if (found.kind == .old_style and found.params.len != 0)
+            if (decl.identifier_list or (found.kind == .old_style and found.params.len != 0))
                 return c.fail(n, "unsupported named K&R function parameters", .{});
             if (found.kind != .old_style or decl.body != null) {
                 if (found.kind == .variadic) return c.fail(n, "incompatible variadic prototype for non-prototype C function", .{});

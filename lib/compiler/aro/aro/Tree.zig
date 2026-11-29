@@ -389,6 +389,8 @@ pub const Node = union(enum) {
         qt: QualType,
         static: bool,
         @"inline": bool,
+        /// The definition used an identifier list followed by parameter declarations.
+        identifier_list: bool = false,
         body: ?Node.Index,
         /// Actual, non-tentative definition of this function.
         definition: ?Node.Index,
@@ -875,6 +877,7 @@ pub const Node = union(enum) {
                             .qt = @bitCast(node_data[0]),
                             .static = attr.static,
                             .@"inline" = attr.@"inline",
+                            .identifier_list = attr.identifier_list,
                             .body = @fromBackingInt(node_data[2]),
                             .definition = null,
                         },
@@ -2070,7 +2073,8 @@ pub const Node = union(enum) {
             thread_local: bool = false,
             implicit: bool = false,
             register: bool = false,
-            _: u26 = 0,
+            identifier_list: bool = false,
+            _: u25 = 0,
         };
 
         const DiagnosticPack = packed struct(u32) {
@@ -2273,6 +2277,7 @@ pub fn setNode(tree: *Tree, node: Node, index: usize) !void {
             repr.data[1] = @bitCast(Node.Repr.DeclAttr{
                 .static = function.static,
                 .@"inline" = function.@"inline",
+                .identifier_list = function.identifier_list,
             });
             if (function.body) |some| {
                 repr.data[2] = @backingInt(some);

@@ -230,6 +230,7 @@ const Context = struct {
 
     fn declareFunction(c: *Context, n: Node.Index) Error!Builder.Function.Index {
         const f = n.get(c.tree).function;
+        if (f.identifier_list) return c.fail(n, "unsupported named K&R function parameters", .{});
         const func = f.qt.base(c.tree.comp).type.func;
         const signature = try Abi.signature(c, func, n);
         const name = try c.b.strtabString(c.tree.tokSlice(f.name_tok));

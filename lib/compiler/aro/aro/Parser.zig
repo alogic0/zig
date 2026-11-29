@@ -1653,6 +1653,7 @@ fn decl(p: *Parser) Error!bool {
 
         var function: Tree.Node.Function = .{
             .name_tok = init_d.d.name,
+            .identifier_list = init_d.d.old_style_func != null,
             .@"inline" = decl_spec.@"inline" != null,
             .static = decl_spec.storage_class == .static,
             .qt = p.func.qt.?,

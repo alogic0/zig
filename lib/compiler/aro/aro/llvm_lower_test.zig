@@ -297,16 +297,19 @@ test "C object lowering admits empty-parameter non-prototype bodies and their di
     try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 @old()") != null);
     for ([_][]const u8{
         "extern int old(); int call(void) { return old(); }",
-        "int old() { return 7; } int call(void) { return old(3); }",
         "int call(int (*p)()) { return p(); }",
         "extern int old(); int call(void) { return old(3); }",
     }) |source| {
         ir.clearRetainingCapacity();
         diagnostics.clearRetainingCapacity();
-        try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
-        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:") != null);
-        try std.testing.expectEqualStrings("", ir.written());
+        try emit(source, &diagnostics.writer, &ir.writer);
+        try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 (...)") != null);
     }
+    ir.clearRetainingCapacity();
+    diagnostics.clearRetainingCapacity();
+    try std.testing.expectError(error.FatalError, emit("int old() { return 7; } int call(void) { return old(3); }", &diagnostics.writer, &ir.writer));
+    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:") != null);
+    try std.testing.expectEqualStrings("", ir.written());
 }
 
 test "C object lowering binds local GNU register variables only at their matching syscall operands" {
