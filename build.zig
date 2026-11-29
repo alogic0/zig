@@ -252,6 +252,7 @@ pub fn build(b: *std.Build) !void {
     if (c_provider != null or c_frontend) {
         const frontend = b.addExecutable(.{
             .name = "aro-llvm",
+            .zig_lib_dir = b.path("lib"),
             .root_module = b.createModule(.{
                 .root_source_file = b.path("lib/compiler/aro-llvm.zig"),
                 .target = target,
