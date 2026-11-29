@@ -587,7 +587,7 @@ pub const QualType = packed struct(u32) {
             .storage_float => |storage_float| storage_float.bits() / 8,
             .int => |int_ty| int_ty.bits(comp) / 8,
             .float => |float_ty| switch (float_ty) {
-                .long_double => comp.target.toZigTarget().cTypeByteSize(.longdouble),
+                .long_double => comp.target.toZigTarget().cTypeByteSize(.longdouble) orelse return null,
                 else => float_ty.bits(comp) / 8,
             },
             .complex => |complex| (complex.sizeofOrNull(comp) orelse return null) * 2,
