@@ -60,9 +60,9 @@ pub fn main(init: std.process.Init) !void {
     const archive_sha = try fileSha(init.io, archive_path);
     var buf: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buf);
-    try stdout.interface.print("zig-c-compiler-rt-v1\n{s}\n{s}\n{s}\n{s}", .{
-        std.fmt.bytesToHex(driver_sha, .lower), std.fmt.bytesToHex(archive_sha, .lower),
-        builtin_id.?,                           source_list.written(),
+    try stdout.interface.print("zig-c-compiler-rt-v1\n{s}\n{s}\n{s}\n{s}\n{s}end\n", .{
+        key,          std.fmt.bytesToHex(driver_sha, .lower), std.fmt.bytesToHex(archive_sha, .lower),
+        builtin_id.?, source_list.written(),
     });
     try stdout.interface.flush();
 }

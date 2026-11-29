@@ -24,6 +24,7 @@ pub fn load(sub: *Compilation, key: Cache.HexDigest, arena: Allocator) !?Compila
     const driver = sub.self_exe_path orelse return null;
     var lines = std.mem.tokenizeScalar(u8, raw, '\n');
     if (!std.mem.eql(u8, lines.next() orelse return null, "zig-c-compiler-rt-v1")) return null;
+    if (!std.mem.eql(u8, lines.next() orelse return null, &key)) return null;
     const driver_sha = parseDigest(Sha256, lines.next() orelse return null) orelse return null;
     const archive_sha = parseDigest(Sha256, lines.next() orelse return null) orelse return null;
     const builtin_hash = sub.root_mod.getBuiltinOptions(sub.config).hash();
@@ -43,7 +44,12 @@ pub fn load(sub: *Compilation, key: Cache.HexDigest, arena: Allocator) !?Compila
     _ = try man.addInputPath(archive_input, .{});
     var sources: std.ArrayList(Source) = .empty;
     var have_root = false;
+    var complete = false;
     while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, "end")) {
+            complete = lines.next() == null;
+            break;
+        }
         if (line.len <= Cache.hex_digest_len + 1 or line[Cache.hex_digest_len] != ' ') return null;
         const digest = parseDigest(Cache.BinDigest, line[0..Cache.hex_digest_len]) orelse return null;
         const path = line[Cache.hex_digest_len + 1 ..];
@@ -56,7 +62,7 @@ pub fn load(sub: *Compilation, key: Cache.HexDigest, arena: Allocator) !?Compila
         const index = try man.addInputPath(.{ .root_dir = lib, .sub_path = path }, .{});
         try sources.append(arena, .{ .index = index, .digest = digest });
     }
-    if (!have_root) return null;
+    if (!complete or !have_root) return null;
 
     var diag: Cache.Manifest.CheckDiagnostic = undefined;
     const result = try man.checkProgressless(&diag);
