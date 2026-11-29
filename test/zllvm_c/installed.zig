@@ -25,9 +25,14 @@ const Case = struct {
     }
 
     fn cc(c: Case, name: []const u8, flags: []const []const u8, success: bool) !std.process.RunResult {
+        return c.tracedCC(name, &.{ "-c", "-g0", "-fno-sanitize=undefined" }, flags, success);
+    }
+
+    fn tracedCC(c: Case, name: []const u8, defaults: []const []const u8, flags: []const []const u8, success: bool) !std.process.RunResult {
         const trace = try c.evidence.realPathFileAlloc(c.io, ".", c.arena);
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(c.arena, &.{ "/usr/bin/strace", "-f", "-e", "trace=execve", "-s", "2048", "-o", try c.arena.print("{s}/{s}.execve", .{ trace, name }), c.zig, "cc", "-c", "-g0", "-fno-sanitize=undefined" });
+        try argv.appendSlice(c.arena, &.{ "/usr/bin/strace", "-f", "-e", "trace=execve", "-s", "2048", "-o", try c.arena.print("{s}/{s}.execve", .{ trace, name }), c.zig, "cc" });
+        try argv.appendSlice(c.arena, defaults);
         try argv.appendSlice(c.arena, flags);
         return c.run(name, argv.items, success);
     }
@@ -58,6 +63,8 @@ pub fn main(init: std.process.Init) !void {
     const c: Case = .{ .io = init.io, .arena = a, .env = init.environ_map, .zig = args[1], .evidence = evidence };
     // Only absolute tools remain accessible during the real SDK invocations.
     try c.env.put("PATH", "/no-host-compiler-on-path");
+    if (args.len == 7 and std.mem.eql(u8, args[5], "defaults"))
+        return checkDefaults(c, args[2], args[3], args[6]);
     if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
@@ -156,6 +163,41 @@ fn checkAnswer(c: Case, clang: []const u8, prefix: []const u8, expected: u32) !v
     try c.write("answer.c", try c.arena.print("int answer(void); int main(void){{return answer()!={d};}}\n", .{expected}));
     _ = try c.run(try c.arena.print("{s}-link", .{prefix}), &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "answer.c", "uses.o", "-o", "answer" }, true);
     _ = try c.run(try c.arena.print("{s}-exec", .{prefix}), &.{"./answer"}, true);
+}
+
+fn checkDefaults(c: Case, month: []const u8, clang: []const u8, reference: []const u8) !void {
+    try c.write("month-caller.c", "int __month_to_secs(int,int);\nint main(int n,char **args){ (void)args; if(n>1) return __month_to_secs(12,0); return __month_to_secs(0,0)!=0 || __month_to_secs(2,1)!=5184000 || __month_to_secs(11,0)!=28857600; }\n");
+    try c.env.put("UBSAN_OPTIONS", "halt_on_error=1");
+    const ref_root = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(reference).?).?).?;
+    try c.env.put("ZIG_LIB_DIR", try std.fs.path.join(c.arena, &.{ ref_root, "source", "lib" }));
+    _ = try c.run("default-reference", &.{ reference, "cc", "-c", month, "-o", "reference.o" }, true);
+    c.env.remove("ZIG_LIB_DIR");
+    _ = try c.tracedCC("default-candidate", &.{"-c"}, &.{month}, true);
+    _ = try c.tracedCC("explicit-O0", &.{ "-c", "-O0", "-g" }, &.{ month, "-o", "explicit.o" }, true);
+    for ([_][]const u8{ "reference.o", "__month_to_secs.o", "explicit.o" }) |obj| {
+        const reloc = try c.run(try c.arena.print("{s}-relocs", .{obj}), &.{ "/usr/bin/readelf", "-rW", obj }, true);
+        for ([_][]const u8{ "out_of_bounds", "pointer_overflow", "type_mismatch_v1", "add_overflow" }) |handler|
+            try c.contains(reloc.stdout, try c.arena.print("__ubsan_handle_{s}", .{handler}));
+        const info = try c.run(try c.arena.print("{s}-debug", .{obj}), &.{ "/usr/bin/readelf", "--debug-dump=info", obj }, true);
+        try c.contains(info.stdout, "DW_TAG_subprogram");
+        try c.contains(info.stdout, "__month_to_secs");
+        const lines = try c.run(try c.arena.print("{s}-lines", .{obj}), &.{ "/usr/bin/readelf", "--debug-dump=decodedline", obj }, true);
+        var covered = [_]bool{false} ** 3;
+        var rows = std.mem.tokenizeScalar(u8, lines.stdout, '\n');
+        while (rows.next()) |row| {
+            var cols = std.mem.tokenizeAny(u8, row, " \t");
+            if (!std.mem.eql(u8, cols.next() orelse continue, "__month_to_secs.c")) continue;
+            const line = std.fmt.parseInt(usize, cols.next() orelse continue, 10) catch continue;
+            if (line >= 7 and line <= 9) covered[line - 7] = true;
+        }
+        if (!std.mem.allEqual(bool, &covered, true)) return error.MissingExecutableSourceLine;
+        _ = try c.run(try c.arena.print("{s}-verify", .{obj}), &.{ "/usr/bin/llvm-dwarfdump-22", "--verify", obj }, true);
+        _ = try c.run(try c.arena.print("{s}-link", .{obj}), &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "-fsanitize=undefined", "month-caller.c", obj, "-o", "month-caller" }, true);
+        _ = try c.run(try c.arena.print("{s}-valid", .{obj}), &.{"./month-caller"}, true);
+        const invalid = try c.run(try c.arena.print("{s}-invalid", .{obj}), &.{ "./month-caller", "out-of-bounds" }, false);
+        try c.contains(invalid.stderr, "__month_to_secs.c:7:");
+        try c.contains(invalid.stderr, "runtime error: index 12 out of bounds");
+    }
 }
 
 fn checkAssembly(c: Case, clang: []const u8, libc: []const u8, list_path: []const u8) !void {
