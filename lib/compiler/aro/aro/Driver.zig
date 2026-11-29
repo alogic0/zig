@@ -48,6 +48,7 @@ diagnostics: *Diagnostics,
 /// Consume the checked tree before native code generation.
 emit_ir: ?*const fn (*Driver, Source, *const Tree) Compilation.Error!void = null,
 sanitize_undefined: bool = false,
+assembler_cpp: bool = false,
 
 inputs: std.ArrayList(Source) = .empty,
 imacros: std.ArrayList(Source) = .empty,
@@ -844,7 +845,11 @@ pub fn parseArgs(
                     }
                     lang = args[i];
                 }
-                if (!mem.eql(u8, lang, "none") and !mem.eql(u8, lang, "c")) {
+                if (d.emit_ir != null and mem.eql(u8, lang, "assembler-with-cpp")) {
+                    d.assembler_cpp = true;
+                    d.only_preprocess = true;
+                    try macro_buf.appendSlice(gpa, "#define __ASSEMBLER__ 1\n");
+                } else if (!mem.eql(u8, lang, "none") and !mem.eql(u8, lang, "c")) {
                     try d.err("language not recognized: '{s}'", .{lang});
                 }
             } else if (mem.startsWith(u8, arg, "-flto")) {
@@ -912,9 +917,9 @@ pub fn parseArgs(
             if (d.comp.target.os.tag == .freestanding) {
                 return d.fatal("Cannot use freestanding target with `-fhosted`", .{});
             }
-        } else {
-            d.comp.target.os.tag = .freestanding;
-        }
+        } else if (d.emit_ir != null) {
+            d.comp.freestanding_language = true;
+        } else d.comp.target.os.tag = .freestanding;
     }
     if (gnuc_version) |unwrapped| {
         const version = GCCVersion.parse(unwrapped);
@@ -1277,7 +1282,7 @@ fn mainImpl(d: *Driver, tc: anytype, args: []const []const u8, comptime fast_exi
     };
 
     const linking = !(d.only_preprocess or d.only_syntax or d.only_compile or d.only_preprocess_and_compile);
-    if (d.emit_ir != null and (linking or !d.only_compile or d.only_syntax or d.only_preprocess or
+    if (d.emit_ir != null and (linking or !d.only_compile or d.only_syntax or d.only_preprocess != d.assembler_cpp or
         d.only_preprocess_and_compile or d.output_name == null or d.inputs.items.len != 1 or
         d.link_objects.items.len != 0)) return d.fatal("expected exactly one C object job", .{});
     if (d.emit_ir != null and d.diagnostics.errors != 0) return error.FatalError;

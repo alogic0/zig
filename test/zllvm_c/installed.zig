@@ -50,12 +50,13 @@ const Case = struct {
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len != 5) return error.ExpectedDriverSourceClangEvidence;
+    if (args.len != 5 and args.len != 7) return error.ExpectedDriverSourceClangEvidence;
     var evidence = try Io.Dir.openDirAbsolute(init.io, args[4], .{});
     defer evidence.close(init.io);
     const c: Case = .{ .io = init.io, .arena = a, .env = init.environ_map, .zig = args[1], .evidence = evidence };
     // Only absolute tools remain accessible during the real SDK invocations.
     try c.env.put("PATH", "/no-host-compiler-on-path");
+    if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
     const elf = try c.run("month-elf", &.{ "/usr/bin/readelf", "-hsW", "month.o" }, true);
@@ -135,4 +136,33 @@ fn checkAnswer(c: Case, clang: []const u8, prefix: []const u8, expected: u32) !v
     try c.write("answer.c", try c.arena.print("int answer(void); int main(void){{return answer()!={d};}}\n", .{expected}));
     _ = try c.run(try c.arena.print("{s}-link", .{prefix}), &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "answer.c", "uses.o", "-o", "answer" }, true);
     _ = try c.run(try c.arena.print("{s}-exec", .{prefix}), &.{"./answer"}, true);
+}
+
+fn checkAssembly(c: Case, clang: []const u8, libc: []const u8, list_path: []const u8) !void {
+    var lines = std.mem.tokenizeAny(u8, try c.read(list_path), "\r\n");
+    var n: usize = 0;
+    while (lines.next()) |unit| : (n += 1) {
+        const src = try std.fs.path.join(c.arena, &.{ libc, unit });
+        const name = try c.arena.print("as-{d}", .{n});
+        _ = try c.cc(name, &.{ "-target", "x86_64-linux-musl", src, "-o", "unit.o" }, true);
+        _ = try c.run(try c.arena.print("{s}-reference", .{name}), &.{ "/usr/bin/as", "--64", "--noexecstack", "-o", "ref.o", src }, true);
+        if (!std.mem.eql(u8, try c.read("unit.o"), try c.read("ref.o"))) return error.AssemblyMismatch;
+        const trace = try c.evidence.readFileAlloc(c.io, try c.arena.print("{s}.execve", .{name}), c.arena, .limited(65536));
+        try c.contains(trace, "/bin/as\"");
+        if (std.mem.find(u8, trace, "/usr/bin/as\"") != null) return error.HostAssemblerOnSDKRoute;
+    }
+    if (n != 23) return error.MuslAssemblyPopulationChanged;
+    try c.write("amount.h", "#define BASE 7\n");
+    try c.write("extra.inc", ".set extra, 3\n");
+    try c.write("fixture.S", "#include \"amount.h\"\n#ifndef __ASSEMBLER__\n#error expected assembler preprocessor\n#endif\n.include \"extra.inc\"\n.text\n.globl answer\n.type answer,@function\nanswer:\nmov $(extra + BASE), %eax\nret\n");
+    const pp_args = [_][]const u8{ "-target", "x86_64-linux-musl", "fixture.S", "-o", "uses.o" };
+    _ = try c.cc("assembler-with-cpp", &pp_args, true);
+    try checkAnswer(c, clang, "asm-cpp", 10);
+    try c.write("extra.inc", ".set extra, 19\n");
+    _ = try c.cc("gas-include-edited", &pp_args, true);
+    try checkAnswer(c, clang, "asm-inc", 26);
+    try c.write("amount.h", "#define BASE 12\n");
+    _ = try c.cc("asm-header-edited", &pp_args, true);
+    try checkAnswer(c, clang, "asm-header", 31);
+    std.debug.print("23 pinned musl assembly objects and CPP/GAS dependency rebuilds passed\n", .{});
 }

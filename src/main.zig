@@ -3374,12 +3374,17 @@ fn buildOutputType(
         const bin = fs.path.dirname(self_exe_path).?;
         const frontend = try fs.path.join(arena, &.{ bin, "aro-llvm" });
         const emitter = c_emitter_override orelse try fs.path.join(arena, &.{ bin, "z_llvm" });
+        const assembler = try fs.path.join(arena, &.{ bin, "as" });
         create_module.opts.use_clang = false;
         create_module.opts.c_tools = .{
             .frontend = Compilation.Config.ZllvmProvider.init(arena, io, frontend) catch |err|
                 fatal("unable to load SDK C frontend '{s}': {t}", .{ frontend, err }),
             .emitter = Compilation.Config.ZllvmProvider.init(arena, io, emitter) catch |err|
                 fatal("unable to load SDK C object provider '{s}': {t}", .{ emitter, err }),
+            .assembler = Compilation.Config.ZllvmProvider.init(arena, io, assembler) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => fatal("unable to load SDK assembler '{s}': {t}", .{ assembler, err }),
+            },
         };
     }
 

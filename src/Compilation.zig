@@ -5481,6 +5481,7 @@ fn directCProviderOutput(comp: *const Compilation) bool {
 fn compileAroObject(
     comp: *Compilation,
     arena: Allocator,
+    man: *Cache.Manifest,
     c_object: *CObject,
     ext: FileExt,
     dep_path: ?[]const u8,
@@ -5490,10 +5491,13 @@ fn compileAroObject(
     const source = c_object.src;
     const mod = source.owner;
     const target = &mod.resolved_target.result;
-    if (ext != .c or target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or target.ofmt != .elf)
-        return comp.failCObj(c_object, "direct C object emission requires C source targeting x86_64-linux-gnu ELF", .{});
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux or (target.abi != .gnu and target.abi != .musl) or target.ofmt != .elf)
+        return comp.failCObj(c_object, "direct object emission requires GNU or musl x86-64 Linux ELF", .{});
     if (comp.clang_preprocessor_mode != .no or comp.emit_asm != null or comp.emit_llvm_ir != null or comp.emit_llvm_bc != null)
         return comp.failCObj(c_object, "direct C compilation supports object output only", .{});
+    if (ext == .assembly or ext == .assembly_with_cpp)
+        return comp.assembleCObject(arena, man, c_object, ext, dep_path, object_path);
+    if (ext != .c) return comp.failCObj(c_object, "unsupported language for direct C object emission", .{});
     if (mod.optimize_mode != .debug or mod.sanitize_c == .trap)
         return comp.failCObj(c_object, "direct C compilation supports -O0 with recoverable or disabled UBSan", .{});
     const debug_lines = switch (comp.config.debug_format) {
@@ -5525,21 +5529,119 @@ fn compileAroObject(
     try argv.appendSlice(source.cache_exempt_flags);
     try argv.append(if (debug_lines) "-g" else "-g0");
     try argv.appendSlice(&.{ "-o", raw_path, source.src_path });
-    if (comp.verbose_cc) try dumpArgv(comp.io, argv.items);
+    try comp.runCObjectTool(arena, c_object, argv.items);
+    tools.emitter.emitC(comp, arena, raw_path, object_path, target, debug_lines) catch |err| switch (err) {
+        error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
+        else => |e| return e,
+    };
+}
+
+fn runCObjectTool(comp: *Compilation, arena: Allocator, c_object: *CObject, argv: []const []const u8) link.Error!void {
+    if (comp.verbose_cc) try dumpArgv(comp.io, argv);
     const result = std.process.run(arena, comp.io, .{
-        .argv = argv.items,
+        .argv = argv,
         .stderr_limit = .limited(32 * 1024 * 1024),
         .stdout_limit = .limited(16 * 1024),
     }) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |e| return e,
-        else => return comp.failCObj(c_object, "unable to execute Aro frontend '{s}': {t}", .{ tools.frontend.path, err }),
+        else => return comp.failCObj(c_object, "unable to execute '{s}': {t}", .{ argv[0], err }),
     };
-    if (!result.term.success()) return comp.failCObj(c_object, "Aro frontend {f}: {s}", .{ result.term, result.stderr });
+    if (!result.term.success()) return comp.failCObj(c_object, "{s} {f}: {s}", .{ argv[0], result.term, result.stderr });
     if (result.stderr.len != 0) log.warn("{s}", .{result.stderr});
-    tools.emitter.emitC(comp, arena, raw_path, object_path, debug_lines) catch |err| switch (err) {
-        error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
-        else => |e| return e,
+}
+
+fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c_object: *CObject, ext: FileExt, dep_path: ?[]const u8, object_path: []const u8) link.Error!void {
+    const tools = comp.config.c_tools.?;
+    const gas = tools.assembler orelse return comp.failCObj(c_object, "missing SDK bin/as for x86-64 assembly", .{});
+    const deps = dep_path orelse return comp.failCObj(c_object, "caller-managed assembler dependencies are unsupported", .{});
+    const source = c_object.src;
+    const cpp = ext == .assembly_with_cpp;
+    const input = if (cpp) try std.fmt.allocPrint(arena, "{s}.s", .{object_path}) else source.src_path;
+    defer if (cpp) Io.Dir.cwd().deleteFile(comp.io, input) catch {};
+    const gas_deps = if (cpp) try std.fmt.allocPrint(arena, "{s}.as.d", .{object_path}) else deps;
+    defer if (cpp) Io.Dir.cwd().deleteFile(comp.io, gas_deps) catch {};
+    var as_argv = std.array_list.Managed([]const u8).init(arena);
+    try as_argv.appendSlice(&.{ gas.path, "--64", "--noexecstack", "--MD", gas_deps });
+    if (!source.owner.strip) try as_argv.append("--gdwarf-4");
+    var pp = std.array_list.Managed([]const u8).init(arena);
+    if (cpp) {
+        const target = &source.owner.resolved_target.result;
+        try pp.appendSlice(&.{ tools.frontend.path, "-x", "assembler-with-cpp", "-target", try target.zigTriple(arena), "-isystem", try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" }) });
+        try comp.addCommonCCArgs(arena, &pp, ext, deps, source.owner, .aro);
+    }
+    for ([_][]const []const u8{ comp.global_cc_argv, source.owner.cc_argv, source.extra_flags, source.cache_exempt_flags }) |list| {
+        var i: usize = 0;
+        while (i < list.len) : (i += 1) {
+            const arg = list[i];
+            if (mem.startsWith(u8, arg, "-Wa,") or mem.eql(u8, arg, "-Xassembler")) {
+                const opts = if (mem.cutPrefix(u8, arg, "-Wa,")) |v| v else opt: {
+                    i += 1;
+                    if (i >= list.len) return comp.failCObj(c_object, "missing assembler option", .{});
+                    break :opt list[i];
+                };
+                var it = mem.splitScalar(u8, opts, ',');
+                while (it.next()) |v| {
+                    if (!mem.eql(u8, v, "--noexecstack") and !mem.eql(u8, v, "--fatal-warnings"))
+                        return comp.failCObj(c_object, "unsupported assembler option '{s}'", .{v});
+                    try as_argv.append(v);
+                }
+                continue;
+            }
+            if (cpp) try pp.append(arg);
+            if (mem.startsWith(u8, arg, "-I")) {
+                const dir = if (arg.len != 2) arg[2..] else inc: {
+                    i += 1;
+                    if (i >= list.len) return comp.failCObj(c_object, "missing assembler include directory", .{});
+                    if (cpp) try pp.append(list[i]);
+                    break :inc list[i];
+                };
+                try as_argv.appendSlice(&.{ "-I", dir });
+            }
+        }
+    }
+    if (cpp) {
+        try pp.appendSlice(&.{ "-o", input, source.src_path });
+        try comp.runCObjectTool(arena, c_object, pp.items);
+    }
+    try as_argv.appendSlice(&.{ "-o", object_path, input });
+    errdefer Io.Dir.cwd().deleteFile(comp.io, object_path) catch {};
+    try comp.runCObjectTool(arena, c_object, as_argv.items);
+    if (cpp) try comp.recordGasIncludes(arena, man, c_object, gas_deps, input);
+}
+
+/// CPP and GAS can both discover includes. The generated .s is temporary and
+/// its source and all CPP inclusions are already recorded by the frontend.
+fn recordGasIncludes(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c_object: *CObject, depfile: []const u8, generated: []const u8) link.Error!void {
+    const bytes = Io.Dir.cwd().readFileAlloc(comp.io, depfile, arena, .unlimited) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => |e| return e,
+        else => return comp.failCObj(c_object, "reading assembler depfile: {t}", .{err}),
     };
+    var it = Cache.DepTokenizer{ .bytes = bytes };
+    var resolved: std.ArrayList(u8) = .empty;
+    while (it.next()) |token| {
+        const path = switch (token) {
+            .target, .target_must_resolve => continue,
+            .prereq => |p| p,
+            .prereq_must_resolve => p: {
+                resolved.clearRetainingCapacity();
+                try token.resolve(arena, &resolved);
+                break :p resolved.items;
+            },
+            else => |err| return comp.failCObj(c_object, "invalid assembler dependency: {f}", .{err}),
+        };
+        if (mem.eql(u8, path, generated)) continue;
+        const opts: Cache.Manifest.AddDiscoveredPathOptions = .{ .discovered_path = .{ .unresolved = .initCwd(path) } };
+        man.addDiscoveredPath(opts) catch |err| return comp.failCObj(c_object, "recording assembler include '{s}': {t}", .{ path, err });
+        if (comp.cache_use == .whole) {
+            const whole = comp.cache_use.whole;
+            if (whole.cache_manifest) |parent| {
+                try whole.cache_manifest_mutex.lock(comp.io);
+                defer whole.cache_manifest_mutex.unlock(comp.io);
+                parent.addDiscoveredPath(opts) catch |err| return comp.failCObj(c_object, "recording whole-build assembler include '{s}': {t}", .{ path, err });
+            }
+        }
+        if (comp.file_system_inputs != null) try comp.appendFileSystemInput(try .fromUnresolved(arena, comp.dirs, &.{path}));
+    }
 }
 
 fn updateCObject(
@@ -5715,7 +5817,7 @@ fn updateCObject(
             null
         else
             try std.fmt.allocPrint(arena, "{s}.diag", .{out_obj_path});
-        const out_dep_path = if (comp.disable_c_depfile or !ext.clangSupportsDepFile())
+        const out_dep_path = if (comp.disable_c_depfile or (!ext.clangSupportsDepFile() and !(aro and ext == .assembly)))
             null
         else
             try std.fmt.allocPrint(arena, "{s}.d", .{out_obj_path});
@@ -5725,7 +5827,7 @@ fn updateCObject(
             else => log.warn("failed to delete {q}: {t}", .{ path, err }),
         };
         if (aro) {
-            try comp.compileAroObject(arena, c_object, ext, out_dep_path, out_obj_path);
+            try comp.compileAroObject(arena, &man, c_object, ext, out_dep_path, out_obj_path);
         } else {
             try comp.addCCArgs(arena, &argv, ext, out_dep_path, c_object.src.owner);
             try argv.appendSlice(c_object.src.extra_flags);
@@ -7616,6 +7718,8 @@ pub fn build_crt_file(
         .root_strip = comp.compilerRtStrip(),
         .link_libc = false,
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
+        .c_tools = comp.config.c_tools,
+        .use_clang = if (comp.config.c_tools != null) false else null,
         .lto = switch (output_mode) {
             .Lib => if (options.allow_lto) comp.config.lto else .none,
             .Obj, .Exe => .none,

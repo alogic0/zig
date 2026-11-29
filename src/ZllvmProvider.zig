@@ -19,6 +19,7 @@ const emit_args = [_][]const u8{
 pub const CTools = struct {
     frontend: Provider,
     emitter: Provider,
+    assembler: ?Provider = null,
 
     pub fn addToCacheHash(tools: CTools, hash: *std.Build.Cache.HashHelper) void {
         hash.addBytes("aro-llvm-c-object-v1");
@@ -26,8 +27,12 @@ pub const CTools = struct {
             hash.addBytes(tool.path);
             hash.addBytes(&tool.sha256);
         }
+        if (tools.assembler) |as| {
+            hash.addBytes(as.path);
+            hash.addBytes(&as.sha256);
+        }
         hash.addListOfBytes(&c_emit_args);
-        hash.addListOfBytes(&c_debug_emit_args);
+        hash.addBytes("--dwarf-lines");
     }
 };
 
@@ -106,11 +111,14 @@ pub fn emit(
     try provider.emitRaw(comp, arena, &emit_args, opt_path, object_path);
 }
 
-const c_emit_args = emit_args ++ [_][]const u8{"--passes=verify"};
-const c_debug_emit_args = c_emit_args ++ [_][]const u8{"--dwarf-lines"};
+const c_emit_args = emit_args[0 .. emit_args.len - 1].* ++ [_][]const u8{"--passes=verify"};
 
-pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, debug_lines: bool) link.Error!void {
-    try provider.emitRaw(comp, arena, if (debug_lines) &c_debug_emit_args else &c_emit_args, raw_path, object_path);
+pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool) link.Error!void {
+    var flags: std.ArrayList([]const u8) = .empty;
+    try flags.appendSlice(arena, &c_emit_args);
+    try flags.append(arena, if (target.abi == .musl) "--target=x86_64-unknown-linux-musl" else "--target=x86_64-unknown-linux-gnu");
+    if (debug_lines) try flags.append(arena, "--dwarf-lines");
+    try provider.emitRaw(comp, arena, flags.items, raw_path, object_path);
 }
 
 fn emitRaw(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, flags: []const []const u8, raw_path: []const u8, object_path: []const u8) link.Error!void {

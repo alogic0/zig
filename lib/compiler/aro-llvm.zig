@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilation.Error!void {
     const target = d.comp.target.toZigTarget();
-    if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or target.ofmt != .elf)
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux or (target.abi != .gnu and target.abi != .musl) or target.ofmt != .elf)
         return d.fatal("unsupported direct C object target", .{});
     const debug_lines = d.comp.code_gen_options.debug != .strip;
     const cwd = std.zig.getResolvedCwd(d.comp.io, d.comp.arena) catch |err|

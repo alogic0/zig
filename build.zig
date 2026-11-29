@@ -245,6 +245,9 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&exe.step);
 
     const c_provider = b.option(std.Build.LazyPath, "zllvm-c-provider", "Install this C object emitter and its Aro frontend beside the driver");
+    if (b.option(std.Build.LazyPath, "zllvm-c-assembler", "Install this GNU x86-64 assembler beside the driver")) |assembler| {
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(assembler, if (flat) .prefix else .bin, "as").step);
+    }
     const c_frontend = b.option(bool, "zllvm-c-frontend", "Install the SDK's direct Aro to LLVM IR frontend") orelse false;
     if (c_provider != null or c_frontend) {
         const frontend = b.addExecutable(.{

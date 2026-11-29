@@ -151,6 +151,7 @@ environment: Environment = .{},
 target: Target = .default,
 /// Direct object emission requires ABI-affecting declarations to be preserved.
 strict_object_attributes: bool = false,
+freestanding_language: bool = false,
 darwin_target_variant: ?Target = null,
 cmodel: std.builtin.CodeModel = .default,
 
@@ -1508,7 +1509,7 @@ fn writeBuiltinMacros(comp: *Compilation, system_defines_mode: SystemDefinesMode
     if (comp.langopts.emulate != .msvc) {
         try w.writeAll("#define __STDC__ 1\n");
     }
-    try w.print("#define __STDC_HOSTED__ {d}\n", .{@intFromBool(comp.target.os.tag != .freestanding)});
+    try w.print("#define __STDC_HOSTED__ {d}\n", .{@intFromBool(!comp.freestanding_language and comp.target.os.tag != .freestanding)});
 
     // standard macros
     try w.writeAll(

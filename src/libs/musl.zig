@@ -19,7 +19,9 @@ pub const CrtFile = enum {
 /// TODO replace anyerror with explicit error set, recording user-friendly errors with
 /// lockAndSetMiscFailure and returning error.AlreadyReported. see libcxx.zig for example.
 pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Progress.Node) anyerror!void {
-    if (!build_options.have_llvm) {
+    const target_info = comp.getTarget();
+    const sdk_static = comp.config.c_tools != null and target_info.cpu.arch == .x86_64 and target_info.os.tag == .linux and target_info.abi == .musl and in_crt_file != .libc_so;
+    if (!build_options.have_llvm and !sdk_static) {
         return error.ZigCompilerNotBuiltWithLLVMExtensions;
     }
     const gpa = comp.gpa;
