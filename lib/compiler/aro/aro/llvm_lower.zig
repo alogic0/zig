@@ -202,6 +202,11 @@ const Context = struct {
         return switch (qt.base(c.tree.comp).type) {
             .void => .void,
             .bool => .i1,
+            .complex => |element| blk: {
+                const fp = element.get(c.tree.comp, .float) orelse return c.fail(n, "unsupported complex C element type", .{});
+                if (fp != .float and fp != .double) return c.fail(n, "unsupported complex C element type", .{});
+                break :blk try c.b.arrayType(2, try c.ty(element, n));
+            },
             .int => |i| c.b.intType(i.bits(c.tree.comp)),
             .pointer => c.b.ptrType(.default),
             .float => |f| switch (f.bits(c.tree.comp)) {
@@ -390,7 +395,7 @@ const Context = struct {
                         const val = try Expr.value(c, expr);
                         if (ret.return_qt.base(c.tree.comp).type == .void) {
                             _ = try c.w.retVoid();
-                        } else if (ret.return_qt.getRecord(c.tree.comp) != null) {
+                        } else if (Abi.storedAggregate(ret.return_qt, c.tree.comp)) {
                             try Abi.ret(c, n, ret.return_qt, val);
                         } else _ = try c.w.ret(val);
                     },
@@ -473,6 +478,17 @@ const Context = struct {
         const node = n.get(c.tree);
         const access: Builder.MemoryAccessKind = if (qt.@"volatile" or qt.base(comp).qt.@"volatile") .@"volatile" else .normal;
         const alignment = Builder.Alignment.fromByteUnits(qt.alignof(comp));
+        if (qt.get(comp, .complex)) |elem| {
+            const complex = @import("llvm_complex.zig");
+            if (node == .default_init_expr) {
+                const zero = try c.b.zeroInitValue(try c.ty(elem, n));
+                try complex.write(c, n, qt, slot, .{ .real = zero, .imag = zero }, access);
+            } else {
+                const val = try Expr.value(c, n);
+                try complex.write(c, n, qt, slot, try complex.read(c, n, qt, val, .normal), access);
+            }
+            return;
+        }
         if (qt.getRecord(comp)) |r| {
             if (qt.is(comp, .@"union") and (node == .union_init_expr or node == .default_init_expr)) {
                 var initialized: u64 = 0;

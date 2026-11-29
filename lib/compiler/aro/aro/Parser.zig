@@ -7198,14 +7198,16 @@ pub const Result = struct {
             }
             res.qt = bool_qt;
             try res.implicitCast(p, .int_to_bool);
+        } else if (src_sk.isFloat() and !src_sk.isReal()) {
+            // C 6.3.1.2 compares the whole scalar to zero. A complex value
+            // whose real component is zero can have a nonzero imaginary part.
+            res.val.boolCast(p.comp);
+            res.qt = bool_qt;
+            try res.implicitCast(p, .float_to_bool);
         } else if (src_sk.isFloat()) {
             const old_val = res.val;
             const value_change_kind = try res.val.floatToInt(bool_qt, p.comp);
             try res.floatToIntWarning(p, bool_qt, old_val, value_change_kind, tok);
-            if (!src_sk.isReal()) {
-                res.qt = res.qt.toReal(p.comp);
-                try res.implicitCast(p, .complex_float_to_real);
-            }
             res.qt = bool_qt;
             try res.implicitCast(p, .float_to_bool);
         }
@@ -7675,10 +7677,6 @@ pub const Result = struct {
                     }
                     cast_kind = .int_to_bool;
                 } else if (src_sk.isFloat()) {
-                    if (!src_sk.isReal()) {
-                        res.qt = res.qt.toReal(p.comp);
-                        try res.implicitCast(p, .complex_float_to_real);
-                    }
                     cast_kind = .float_to_bool;
                 }
             } else if (dest_sk.isInt()) {
@@ -9389,7 +9387,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
             p.tok_i += 1;
 
             var operand = try p.expectResult(try p.unExpr(eval));
-            try operand.lvalConversion(p);
+            if (!operand.qt.is(p.comp, .complex)) try operand.lvalConversion(p);
             if (operand.qt.isInvalid()) return operand;
 
             const scalar_kind = operand.qt.scalarKind(p.comp);
@@ -9410,7 +9408,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 },
             }
             // convert _Complex T to T
-            operand.qt = operand.qt.toReal(p.comp);
+            operand.qt = operand.qt.toReal(p.comp).withQualifiers(operand.qt.base(p.comp).qt);
             try operand.un(p, .imag_expr, tok);
             return operand;
         },
@@ -9419,13 +9417,13 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
             p.tok_i += 1;
 
             var operand = try p.expectResult(try p.unExpr(eval));
-            try operand.lvalConversion(p);
+            if (!operand.qt.is(p.comp, .complex)) try operand.lvalConversion(p);
             if (operand.qt.isInvalid()) return operand;
             if (!operand.qt.isInt(p.comp) and !operand.qt.isFloat(p.comp)) {
                 try p.err(real_tok, .invalid_real, .{operand.qt});
             }
             // convert _Complex T to T
-            operand.qt = operand.qt.toReal(p.comp);
+            operand.qt = operand.qt.toReal(p.comp).withQualifiers(operand.qt.base(p.comp).qt);
             operand.val = try operand.val.realPart(p.comp);
             try operand.un(p, .real_expr, tok);
             return operand;
@@ -10952,6 +10950,9 @@ fn parseFloat(p: *Parser, buf: []const u8, suffix: number_literal.Suffix, tok_i:
         .node = try p.addNode(.{ .float_literal = .{ .qt = qt, .literal_tok = tok_i } }),
         .val = val,
     };
+    // Typed tree consumers may need the literal independently of a folded
+    // enclosing expression (including the coefficient of an imaginary literal).
+    try res.putValue(p);
     if (suffix.isImaginary()) {
         try p.err(tok_i, .gnu_imaginary_constant, .{});
         res.qt = try qt.toComplex(p.comp);

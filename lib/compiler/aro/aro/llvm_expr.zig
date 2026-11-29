@@ -22,6 +22,7 @@ const Error = @import("Compilation.zig").Error;
 const QualType = @import("TypeStore.zig").QualType;
 const Interner = @import("../backend.zig").Interner;
 const Abi = @import("llvm_abi.zig");
+const Complex = @import("llvm_complex.zig");
 const Sanitize = @import("llvm_sanitize.zig");
 const Debug = @import("llvm_debug.zig");
 
@@ -46,6 +47,16 @@ fn addressMode(c: anytype, n: N, allow_one_past: bool) Error!B.Value {
             return c.lookup(ref.decl);
         },
         .member_access_expr, .member_access_ptr_expr => |a| return Abi.memberAddress(c, n, a, n.get(c.tree) == .member_access_ptr_expr),
+        .real_expr, .imag_expr => |un| {
+            const qt = un.operand.qt(c.tree);
+            if (!qt.is(c.tree.comp, .complex)) return c.fail(n, "unsupported real-scalar component lvalue", .{});
+            const storage = try address(c, un.operand);
+            if (c.options.sanitize_undefined) switch (lvalueOrigin(c, un.operand).get(c.tree)) {
+                .deref_expr, .array_access_expr => return c.fail(n, "unsupported sanitized access to an indirect complex component", .{}),
+                else => {},
+            };
+            return Complex.componentPointer(c, n, qt, storage, n.get(c.tree) == .imag_expr);
+        },
         .compound_literal_expr => |lit| return Abi.literal(c, n, lit),
         .paren_expr => |un| return addressMode(c, un.operand, allow_one_past),
         .deref_expr => |un| return value(c, un.operand),
@@ -103,6 +114,7 @@ fn lvalueType(c: anytype, origin: N) QualType {
     // storage must still honor the pointed-to qualifiers, including volatile.
     return switch (origin.get(c.tree)) {
         .deref_expr => |un| un.operand.qt(c.tree).childType(c.tree.comp),
+        .real_expr, .imag_expr => |un| origin.qt(c.tree).withQualifiers(lvalueType(c, lvalueOrigin(c, un.operand)).base(c.tree.comp).qt),
         else => origin.qt(c.tree),
     };
 }
@@ -119,7 +131,9 @@ pub fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
             return Sanitize.booleanLoad(c, n, byte, qt);
         }
     }
-    if (qt.getRecord(c.tree.comp) != null) return Abi.spill(c, n, qt, ptr);
+    if (qt.is(c.tree.comp, .complex))
+        return Complex.make(c, n, qt, try Complex.read(c, n, qt, ptr, access));
+    if (Abi.storedAggregate(qt, c.tree.comp)) return Abi.spill(c, n, qt, ptr);
     return c.w.load(access, try c.ty(qt, n), ptr, .fromByteUnits(qt.alignof(c.tree.comp)), "");
 }
 
@@ -129,7 +143,9 @@ pub fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C store", .{});
     const access = volatileAccess(qt, c);
     if (c.options.sanitize_undefined) try checkAccess(c, origin, qt, ptr, access, true);
-    if (qt.getRecord(c.tree.comp) != null) return Abi.copy(c, n, qt, ptr, val);
+    if (qt.is(c.tree.comp, .complex))
+        return Complex.write(c, n, qt, ptr, try Complex.read(c, n, qt, val, .normal), access);
+    if (Abi.storedAggregate(qt, c.tree.comp)) return Abi.copy(c, n, qt, ptr, val);
     // C _Bool occupies one byte in an object even though expression values
     // use i1. Materialize the canonical 0/1 representation on each write.
     const stored = if (qt.is(c.tree.comp, .bool)) try c.w.cast(.zext, val, .i8, "") else val;
@@ -172,6 +188,7 @@ fn ptrOffset(c: anytype, n: N, ptr: B.Value, elem: QualType, index: B.Value, idx
 
 pub fn truth(c: anytype, n: N) Error!B.Value {
     const val = try value(c, n);
+    if (n.qt(c.tree).is(c.tree.comp, .complex)) return Complex.truth(c, n, n.qt(c.tree), val);
     if (val == .none) return c.fail(n, "void value in C condition", .{});
     const ty = val.typeOfWip(c.w);
     if (ty == .i1) return val;
@@ -182,7 +199,8 @@ pub fn truth(c: anytype, n: N) Error!B.Value {
 }
 
 fn conditional(c: anytype, n: N, cond: N, yes_expr: ?N, no_expr: ?N) Error!B.Value {
-    const ty = try c.ty(n.qt(c.tree), n);
+    const expr_qt = n.qt(c.tree);
+    const ty = if (Abi.storedAggregate(expr_qt, c.tree.comp)) try c.b.ptrType(.default) else try c.ty(expr_qt, n);
     const yes = try c.w.block(0, "cond.true");
     const no = try c.w.block(0, "cond.false");
     const end = try c.w.block(2, "cond.end");
@@ -225,6 +243,7 @@ fn arith(c: anytype, n: N, bin: Tree.Node.Binary) Error!B.Value {
     const tag = std.meta.activeTag(n.get(c.tree));
     const lhs_qt = bin.lhs.qt(c.tree);
     const rhs_qt = bin.rhs.qt(c.tree);
+    if (lhs_qt.is(comp, .complex) or rhs_qt.is(comp, .complex)) return complexBinary(c, n, bin);
     if (tag == .add_expr or tag == .sub_expr) {
         if (lhs_qt.get(comp, .pointer)) |ptr| {
             if (rhs_qt.is(comp, .pointer)) {
@@ -361,6 +380,18 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .builtin_types_compatible_p,
         => return literal(c, n),
         .paren_expr, .plus_expr => |un| return value(c, un.operand),
+        .imaginary_literal => |un| {
+            const v = try value(c, un.operand);
+            if (!v.typeOfWip(c.w).isFloatingPoint()) return c.fail(n, "unsupported complex integer literal", .{});
+            return Complex.make(c, n, un.qt, .{ .real = try c.b.zeroInitValue(v.typeOfWip(c.w)), .imag = v });
+        },
+        .real_expr, .imag_expr => |un| {
+            const qt = un.operand.qt(c.tree);
+            if (c.tree.isLval(n)) return load(c, n, try address(c, n));
+            const v = try value(c, un.operand);
+            if (qt.is(c.tree.comp, .complex)) return Complex.component(c, n, qt, v, node == .imag_expr, .normal);
+            return if (node == .imag_expr) c.b.zeroInitValue(v.typeOfWip(c.w)) else v;
+        },
         .string_literal_expr => return address(c, n),
         .builtin_call_expr => |b| return Abi.builtin(c, n, b),
         .decl_ref_expr, .deref_expr, .member_access_expr, .member_access_ptr_expr, .compound_literal_expr, .array_access_expr, .compound_assign_dummy_expr => {
@@ -408,6 +439,15 @@ pub fn value(c: anytype, n: N) Error!B.Value {
                     return Float.cast(c, n, if (src.scalarBits(c.b) > dest.scalarBits(c.b)) .fptrunc else .fpext, v, dest);
                 },
                 .int_to_float, .bool_to_float => return Float.cast(c, n, if (signedness(source, c.tree.comp) == .signed) .sitofp else .uitofp, try value(c, operand), try c.ty(cast.qt, n)),
+                .complex_float_to_real => {
+                    const real = try Complex.component(c, n, source, try value(c, operand), false, .normal);
+                    return c.w.conv(.unneeded, real, try c.ty(cast.qt, n), "");
+                },
+                .real_to_complex_float => {
+                    const real = try value(c, operand);
+                    return Complex.make(c, n, cast.qt, .{ .real = real, .imag = try c.b.zeroInitValue(real.typeOfWip(c.w)) });
+                },
+                .complex_float_cast => return Complex.converted(c, n, cast.qt, try Complex.read(c, n, source, try value(c, operand), .normal)),
                 .float_to_int => {
                     if (c.options.sanitize_undefined) return c.fail(n, "unsupported sanitized C floating-to-integer cast", .{});
                     return Float.cast(c, n, if (signedness(cast.qt, c.tree.comp) == .signed) .fptosi else .fptoui, try value(c, operand), try c.ty(cast.qt, n));
@@ -461,12 +501,22 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .bool_not_expr => |un| return intCast(c, try c.w.not(try truth(c, un.operand), ""), try c.ty(un.qt, n), .unsigned),
         .negate_expr => |un| {
             const val = try value(c, un.operand);
+            if (un.qt.is(c.tree.comp, .complex)) {
+                const lanes = try Complex.read(c, n, un.qt, val, .normal);
+                return Complex.make(c, n, un.qt, .{ .real = try c.w.un(.fneg, lanes.real, ""), .imag = try c.w.un(.fneg, lanes.imag, "") });
+            }
             if (val.typeOfWip(c.w).isFloatingPoint()) return c.w.un(.fneg, val, "");
             if (c.options.sanitize_undefined and signedness(un.qt, c.tree.comp) == .signed)
                 return Sanitize.negation(c, n, val, un.qt);
             return c.w.neg(val, "");
         },
-        .bit_not_expr => |un| return c.w.not(try value(c, un.operand), ""),
+        .bit_not_expr => |un| {
+            if (un.qt.is(c.tree.comp, .complex)) {
+                const lanes = try Complex.read(c, n, un.qt, try value(c, un.operand), .normal);
+                return Complex.make(c, n, un.qt, .{ .real = lanes.real, .imag = try c.w.un(.fneg, lanes.imag, "") });
+            }
+            return c.w.not(try value(c, un.operand), "");
+        },
         .pre_inc_expr => |un| return increment(c, n, un, false, false),
         .post_inc_expr => |un| return increment(c, n, un, false, true),
         .pre_dec_expr => |un| return increment(c, n, un, true, false),
@@ -474,4 +524,50 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .call_expr => |call| return callExpr(c, n, call),
         else => return c.fail(n, "unsupported C expression '{s}'", .{@tagName(node)}),
     }
+}
+
+/// Aro inserts a real-to-complex conversion during usual arithmetic conversions.
+/// Keep the operand's original domain: adding a synthesized +0.0 to an
+/// imaginary component can change the sign of a zero.
+fn promotedReal(c: anytype, n: N) bool {
+    const node = n.get(c.tree);
+    return node == .cast and node.cast.implicit and node.cast.kind == .real_to_complex_float;
+}
+
+fn complexBinary(c: anytype, n: N, bin: Tree.Node.Binary) Error!B.Value {
+    const tag = std.meta.activeTag(n.get(c.tree));
+    const lhs_qt = bin.lhs.qt(c.tree);
+    const rhs_qt = bin.rhs.qt(c.tree);
+    if (!lhs_qt.is(c.tree.comp, .complex) or !rhs_qt.is(c.tree.comp, .complex))
+        return c.fail(n, "unsupported C complex operand conversion", .{});
+    const a = try Complex.read(c, n, lhs_qt, try value(c, bin.lhs), .normal);
+    const b = try Complex.read(c, n, rhs_qt, try value(c, bin.rhs), .normal);
+    const lhs_real = promotedReal(c, bin.lhs);
+    const rhs_real = promotedReal(c, bin.rhs);
+    switch (tag) {
+        .equal_expr, .not_equal_expr => {
+            const equal = tag == .equal_expr;
+            const pred: B.FloatCondition = if (equal) .oeq else .une;
+            const real = try Float.compare(c, n, pred, a.real, b.real);
+            const imag = try Float.compare(c, n, pred, a.imag, b.imag);
+            return intCast(c, try c.w.bin(if (equal) .@"and" else .@"or", real, imag, ""), try c.ty(bin.qt, n), .unsigned);
+        },
+        .add_expr, .sub_expr => {
+            const op: B.Function.Instruction.Tag = if (tag == .add_expr) .fadd else .fsub;
+            const imag = if (rhs_real) a.imag else if (lhs_real)
+                (if (tag == .add_expr) b.imag else try c.w.un(.fneg, b.imag, ""))
+            else
+                try Float.binary(c, n, op, a.imag, b.imag);
+            return Complex.make(c, n, bin.qt, .{ .real = try Float.binary(c, n, op, a.real, b.real), .imag = imag });
+        },
+        .mul_expr => if (!lhs_real and !rhs_real) return Complex.product(c, n, bin.qt, a, b) else {
+            const imag = if (lhs_real) try Float.binary(c, n, .fmul, a.real, b.imag) else try Float.binary(c, n, .fmul, a.imag, b.real);
+            return Complex.make(c, n, bin.qt, .{ .real = try Float.binary(c, n, .fmul, a.real, b.real), .imag = imag });
+        },
+        .div_expr => if (!rhs_real) return Complex.runtime(c, n, bin.qt, a, b, true) else {
+            return Complex.make(c, n, bin.qt, .{ .real = try Float.binary(c, n, .fdiv, a.real, b.real), .imag = try Float.binary(c, n, .fdiv, a.imag, b.real) });
+        },
+        else => {},
+    }
+    return c.fail(n, "unsupported C complex operation '{s}'", .{@tagName(tag)});
 }

@@ -72,6 +72,10 @@ const Registers = struct { gp: usize = 0, sse: usize = 0 };
 fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!void {
     const comp = c.tree.comp;
     switch (qt.base(comp).type) {
+        .complex => |element| {
+            try countLeaves(c, n, element, pos, classes);
+            try countLeaves(c, n, element, pos + @as(usize, @intCast(element.sizeof(comp))), classes);
+        },
         .@"struct", .@"union" => |record| for (record.fields) |f| {
             try countLeaves(c, n, f.qt, pos + @as(usize, @intCast(f.layout.offset_bits / 8)), classes);
         },
@@ -94,9 +98,13 @@ fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!v
     }
 }
 
+pub fn storedAggregate(qt: QT, comp: *const @import("Compilation.zig")) bool {
+    return qt.getRecord(comp) != null or qt.is(comp, .complex);
+}
+
 fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
     const comp = c.tree.comp;
-    if (qt.getRecord(comp) == null) {
+    if (!storedAggregate(qt, comp)) {
         if (qt.get(comp, .float)) |f| {
             if (f.bits(comp) == 80)
                 return c.fail(n, "unsupported x87 long double at a C call boundary", .{});
@@ -113,7 +121,7 @@ fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
         }
         return .{ .kind = .scalar };
     }
-    _ = try recordType(c, qt, n);
+    _ = try c.ty(qt, n);
     const size = qt.sizeof(comp);
     if (size > 16) return .{ .kind = .memory };
     var classes = [2]Class{ .empty, .empty };
@@ -316,7 +324,7 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, f: Func) Error!B.Value {
     for (node.args, 0..) |arg, i| {
         const qt = if (i < f.params.len) f.params[i].qt else arg.qt(c.tree);
         const fixed_shape = try shape(c, qt, arg, &regs);
-        const s = if (i >= f.params.len and qt.getRecord(comp) != null) blk: {
+        const s = if (i >= f.params.len and storedAggregate(qt, comp)) blk: {
             // A single register-class eightbyte also uses scalar stack passing
             // once its register bank is exhausted.
             const anonymous = if (fixed_shape.kind == .memory) try shape(c, qt, arg, null) else fixed_shape;
