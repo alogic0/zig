@@ -206,14 +206,24 @@ const Context = struct {
         } else try c.b.addFunction(signature.ty, name, .default);
         // A later extern declaration inherits internal linkage from a visible static one.
         const g = idx.ptr(c.b).global;
+        var no_return = c.tree.attr_map.hasAttribute(n, .noreturn);
+        for (idx.getAttributes(c.b).func(c.b).slice(c.b)) |attr| {
+            if (attr.getKind(c.b) == .noreturn) no_return = true;
+        }
         if (c.prototypes.get(c.tree.tokSlice(f.name_tok))) |decls| {
             for (decls.items) |decl| {
                 const proto = decl.get(c.tree).function;
+                no_return = no_return or c.tree.attr_map.hasAttribute(decl, .noreturn);
                 try Globals.applySymbolAttrs(c, decl, g, proto.static, f.body != null);
             }
         }
         try Globals.applySymbolAttrs(c, n, g, f.static or g.ptrConst(c.b).linkage == .internal, f.body != null);
-        idx.setAttributes(signature.attrs, c.b);
+        if (no_return) {
+            var attrs = try signature.attrs.toWip(c.b);
+            defer attrs.deinit(c.b);
+            try attrs.addFnAttr(.noreturn, c.b);
+            idx.setAttributes(try attrs.finish(c.b), c.b);
+        } else idx.setAttributes(signature.attrs, c.b);
         try c.bind(n, idx.toValue(c.b));
         return idx;
     }

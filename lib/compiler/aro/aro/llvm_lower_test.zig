@@ -322,3 +322,19 @@ test "C GNU header attributes preserve allocation declarations and machine-word 
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
     }
 }
+
+test "C GNU header attributes keep noreturn after redeclaration and accept const calls" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\extern _Noreturn void stop(int);
+        \\extern void stop(int);
+        \\extern int bit_count(unsigned) __attribute__((const));
+        \\int answer(unsigned n) { if (!n) stop(7); return bit_count(n); }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "@stop(i32", "noreturn", "@bit_count(i32", "define i32 @answer(" }) |needle|
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}
