@@ -145,3 +145,42 @@ test "C header emission diagnoses a required unsupported internal inline definit
         try std.testing.expectEqualStrings("", ir.written());
     }
 }
+test "C object lowering preserves GNU syscall registers and barrier memory effects" {
+    if (@import("builtin").target.cpu.arch != .x86_64 or @import("builtin").target.os.tag != .linux)
+        return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\long send_bytes(long fd, long ptr, long len) {
+        \\  unsigned long result;
+        \\  __asm__ __volatile__ ("" ::: "memory");
+        \\  __asm__("pause");
+        \\  __asm__ __volatile__ ("syscall" : "=a"(result) : "a"(1L), "D"(fd), "S"(ptr), "d"(len) : "rcx", "r11", "memory");
+        \\  return result;
+        \\}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{
+        "asm sideeffect \"\", \"~{memory},~{dirflag},~{fpsr},~{flags}\"",
+        "asm sideeffect \"pause\", \"~{dirflag},~{fpsr},~{flags}\"",
+        "asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},~{memory},~{rcx},~{r11},~{dirflag},~{fpsr},~{flags}\"",
+    }) |needle| try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}
+
+test "C object lowering diagnoses unsupported GNU asm before writing IR" {
+    if (@import("builtin").target.cpu.arch != .x86_64 or @import("builtin").target.os.tag != .linux)
+        return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try std.testing.expectError(error.FatalError, emit(
+        \\int first(void) { return 7; }
+        \\void unsupported(void) { __asm__ __volatile__("pause" ::: "rax"); }
+    , &diagnostics.writer, &ir.writer));
+    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:2:") != null);
+    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "unsupported x86_64 GNU asm clobber 'rax'") != null);
+    try std.testing.expectEqualStrings("", ir.written());
+}

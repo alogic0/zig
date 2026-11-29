@@ -304,6 +304,7 @@ const Context = struct {
         if (c.terminated and node != .labeled_stmt) c.enter(try c.w.block(0, "unreachable.cont"));
         if (c.options.debug_lines) try Debug.location(c, n);
         switch (node) {
+            .asm_stmt => |node_asm| try @import("llvm_asm.zig").statement(c, n, node_asm),
             .compound_stmt => |block| for (block.body) |child| try c.statement(child),
             .decl_stmt => |decl| for (decl.decls) |child| try c.statement(child),
             .typedef, .empty_decl, .static_assert, .null_stmt, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},

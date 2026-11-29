@@ -118,7 +118,7 @@ fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
     return c.w.load(access, try c.ty(qt, n), ptr, .fromByteUnits(qt.alignof(c.tree.comp)), "");
 }
 
-fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
+pub fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
     const origin = lvalueOrigin(c, n);
     const qt = lvalueType(c, origin);
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C store", .{});
