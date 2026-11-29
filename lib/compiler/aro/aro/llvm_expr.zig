@@ -39,7 +39,11 @@ fn addressMode(c: anytype, n: N, allow_one_past: bool) Error!B.Value {
     defer c.w.debug_location = previous_location;
     if (c.options.debug_lines) try Debug.location(c, n);
     switch (n.get(c.tree)) {
-        .decl_ref_expr => |ref| return c.lookup(ref.decl),
+        .decl_ref_expr => |ref| {
+            if (@import("llvm_asm.zig").registerName(c, ref.decl)) |reg|
+                return c.fail(n, "unsupported use of register-bound C local {s} outside its GNU asm operand", .{reg});
+            return c.lookup(ref.decl);
+        },
         .member_access_expr, .member_access_ptr_expr => |a| return Abi.memberAddress(c, n, a, n.get(c.tree) == .member_access_ptr_expr),
         .compound_literal_expr => |lit| return Abi.literal(c, n, lit),
         .paren_expr => |un| return addressMode(c, un.operand, allow_one_past),
@@ -102,7 +106,7 @@ fn lvalueType(c: anytype, origin: N) QualType {
     };
 }
 
-fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
+pub fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
     const origin = lvalueOrigin(c, n);
     const qt = lvalueType(c, origin);
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C load", .{});

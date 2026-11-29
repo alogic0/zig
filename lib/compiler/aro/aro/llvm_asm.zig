@@ -16,6 +16,42 @@ fn literal(c: anytype, n: N) Error![]const u8 {
     return bytes[0 .. bytes.len - 1];
 }
 
+/// A local register declaration only binds the hardware register when an
+/// extended asm operand uses it. Keep its ordinary initialized C value in
+/// a local slot until that point.
+pub fn registerName(c: anytype, decl: N) ?[]const u8 {
+    const v = switch (decl.get(c.tree)) {
+        .variable => |v| v,
+        else => return null,
+    };
+    if (v.storage_class != .register) return null;
+    for (c.tree.attr_map.attrs(decl)) |ref| switch (c.tree.attr_map.get(ref).args) {
+        .asm_label => |a| {
+            const bytes = a.name.toBytes(c.tree.comp);
+            return if (bytes.len > 0 and bytes[bytes.len - 1] == 0) bytes[0 .. bytes.len - 1] else bytes;
+        },
+        else => {},
+    };
+    return null;
+}
+
+fn fixedInput(c: anytype, input: N, name: []const u8) Error!B.Value {
+    var n = input;
+    while (true) switch (n.get(c.tree)) {
+        .paren_expr => |p| n = p.operand,
+        .cast => |p| if (p.kind == .lval_to_rval) {
+            n = p.operand;
+        } else break,
+        .decl_ref_expr => |r| {
+            if (registerName(c, r.decl)) |reg| if (std.mem.eql(u8, reg, name))
+                return Expr.load(c, n, try c.lookup(r.decl));
+            break;
+        },
+        else => break,
+    };
+    return c.fail(input, "GNU asm syscall requires a local register bound to {s}", .{name});
+}
+
 pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     const target = c.tree.comp.target;
     if (target.cpu.arch != .x86_64 or target.os.tag != .linux)
@@ -56,8 +92,8 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
 
     if (!asm_node.quals.@"volatile" or !memory or !rcx or !r11)
         return c.fail(n, "GNU asm syscall requires volatile and the memory, rcx and r11 clobbers", .{});
-    if (asm_node.outputs.len != 1 or asm_node.inputs.len < 1 or asm_node.inputs.len > 4)
-        return c.fail(n, "GNU asm syscall supports one accumulator output and zero to three arguments", .{});
+    if (asm_node.outputs.len != 1 or asm_node.inputs.len < 1 or asm_node.inputs.len > 7)
+        return c.fail(n, "GNU asm syscall supports one accumulator output and zero to six arguments", .{});
     const output = asm_node.outputs[0];
     if (!std.mem.eql(u8, try literal(c, output.constraint), "=a"))
         return c.fail(output.constraint, "GNU asm syscall requires the =a output constraint", .{});
@@ -65,14 +101,15 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     if (!qt.isInt(c.tree.comp) or try c.ty(qt, output.expr) != .i64)
         return c.fail(output.expr, "GNU asm syscall output must be a 64-bit integer", .{});
     const out_ptr = try Expr.address(c, output.expr);
-    const input_constraints = [_][]const u8{ "a", "D", "S", "d" };
-    var values: [4]B.Value = undefined;
+    const input_constraints = [_][]const u8{ "a", "D", "S", "d", "r", "r", "r" };
+    const extra_registers = [_][]const u8{ "r10", "r8", "r9" };
+    var values: [7]B.Value = undefined;
     for (asm_node.inputs, 0..) |input, i| {
         if (!std.mem.eql(u8, try literal(c, input.constraint), input_constraints[i]))
             return c.fail(input.constraint, "GNU asm syscall operand {d} requires constraint '{s}'", .{ i, input_constraints[i] });
         if (!input.expr.qt(c.tree).isInt(c.tree.comp) or try c.ty(input.expr.qt(c.tree), input.expr) != .i64)
             return c.fail(input.expr, "GNU asm syscall input must be a 64-bit integer", .{});
-        values[i] = try Expr.value(c, input.expr);
+        values[i] = if (i < 4) try Expr.value(c, input.expr) else try fixedInput(c, input.expr, extra_registers[i - 4]);
     }
     const clobbers = ",~{memory},~{rcx},~{r11}," ++ default_clobbers;
     const accumulator = "={rax},{rax}";
@@ -81,9 +118,13 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
         2 => accumulator ++ ",{rdi}" ++ clobbers,
         3 => accumulator ++ ",{rdi},{rsi}" ++ clobbers,
         4 => accumulator ++ ",{rdi},{rsi},{rdx}" ++ clobbers,
+        5 => accumulator ++ ",{rdi},{rsi},{rdx},{r10}" ++ clobbers,
+        6 => accumulator ++ ",{rdi},{rsi},{rdx},{r10},{r8}" ++ clobbers,
+        7 => accumulator ++ ",{rdi},{rsi},{rdx},{r10},{r8},{r9}" ++ clobbers,
+
         else => unreachable,
     };
-    const types: [4]B.Type = @splat(.i64);
+    const types: [7]B.Type = @splat(.i64);
     const ty = try c.b.fnType(.i64, types[0..asm_node.inputs.len], .normal);
     const result = try c.w.callAsm(.none, ty, .{ .sideeffect = true }, try c.b.string("syscall"), try c.b.string(constraints), values[0..asm_node.inputs.len], "");
     try Expr.store(c, output.expr, out_ptr, result);

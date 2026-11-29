@@ -315,6 +315,7 @@ const Context = struct {
                 if (v.thread_local) return c.unsupported(n);
                 for (c.tree.attr_map.attrs(n)) |ref| switch (c.tree.attr_map.get(ref).args) {
                     .alignment, .unused, .deprecated => {},
+                    .asm_label => if (v.storage_class != .register) return c.fail(n, "GNU asm label on a local requires register storage", .{}),
                     else => |attr| return c.fail(n, "unsupported local variable attribute {s}", .{@tagName(attr)}),
                 };
                 const ptr = try c.localSlot(n, v.qt);

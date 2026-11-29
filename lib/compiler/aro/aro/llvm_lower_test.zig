@@ -18,6 +18,7 @@ fn emit(source: []const u8, diagnostics: *std.Io.Writer, output: *std.Io.Writer)
         .environ_map = null,
     });
     defer comp.deinit();
+    comp.strict_object_attributes = true;
     comp.code_gen_options.emit_llvm_aliases = true;
     const file = try comp.addSourceFromBuffer("case.c", source);
     var pp = try Preprocessor.init(&comp, .{ .base_file = file.id });
@@ -206,6 +207,40 @@ test "C object lowering admits empty-parameter non-prototype bodies and their di
         diagnostics.clearRetainingCapacity();
         try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
         try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:") != null);
+        try std.testing.expectEqualStrings("", ir.written());
+    }
+}
+
+test "C object lowering binds local GNU register variables only at their matching syscall operands" {
+    if (@import("builtin").target.cpu.arch != .x86_64 or @import("builtin").target.os.tag != .linux)
+        return error.SkipZigTest;
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\long route(long n, long x) {
+        \\  register long a __asm__("r10") = x, b __asm__("r8") = x, c __asm__("r9") = x;
+        \\  long result;
+        \\  __asm__ volatile("syscall" : "=a"(result) : "a"(n), "D"(x), "S"(x), "d"(x), "r"(a), "r"(b), "r"(c) : "r11", "memory", "rcx");
+        \\  return result;
+        \\}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "{rdx},{r10},{r8},{r9},~{memory}") != null);
+
+    const open = "long route(long x) { ";
+    const body = "long r; __asm__ volatile(\"syscall\" : \"=a\"(r) : \"a\"(x), \"D\"(x), \"S\"(x), \"d\"(x), \"r\"(a) : \"rcx\", \"r11\", \"memory\"); return r; }";
+    for ([_][]const u8{
+        open ++ "register long a __asm__(\"r8\") = x; " ++ body,
+        open ++ "register long a = x; " ++ body,
+        open ++ "long a = x; " ++ body,
+        open ++ "register long a __asm__(\"r10\") = x; return a; }",
+    }) |src| {
+        ir.clearRetainingCapacity();
+        diagnostics.clearRetainingCapacity();
+        try std.testing.expectError(error.FatalError, emit(src, &diagnostics.writer, &ir.writer));
+        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:") != null);
+        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "register") != null);
         try std.testing.expectEqualStrings("", ir.written());
     }
 }
