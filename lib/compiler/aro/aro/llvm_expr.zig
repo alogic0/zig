@@ -521,8 +521,9 @@ pub fn value(c: anytype, n: N) Error!B.Value {
                 },
                 .complex_float_cast => return Complex.converted(c, n, cast.qt, try Complex.read(c, n, source, try value(c, operand), .normal)),
                 .float_to_int => {
-                    if (c.options.sanitize_undefined) return c.fail(n, "unsupported sanitized C floating-to-integer cast", .{});
-                    return Float.cast(c, n, if (signedness(cast.qt, c.tree.comp) == .signed) .fptosi else .fptoui, try value(c, operand), try c.ty(cast.qt, n));
+                    const v = try value(c, operand);
+                    if (c.options.sanitize_undefined) try Sanitize.floatToInteger(c, n, v, source, cast.qt);
+                    return Float.cast(c, n, if (signedness(cast.qt, c.tree.comp) == .signed) .fptosi else .fptoui, v, try c.ty(cast.qt, n));
                 },
                 else => return c.fail(n, "unsupported C cast '{s}'", .{@tagName(cast.kind)}),
             }

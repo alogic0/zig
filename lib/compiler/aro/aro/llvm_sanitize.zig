@@ -75,6 +75,35 @@ fn handle(c: anytype, n: N, val: B.Value) Error!B.Value {
     return c.w.cast(.zext, val, word, "");
 }
 
+// C truncates before checking representability. In particular, negative
+// fractions greater than -1 are representable as unsigned zero.
+fn floatCastRange(comptime F: type, c: anytype, value: B.Value, bits: u7, signed: bool) Error!B.Value {
+    const magnitude_bits: u7 = bits - @intFromBool(signed);
+    const upper: i128 = @as(i128, 1) << magnitude_bits;
+    const lower: i128 = if (signed) -upper - 1 else -1;
+    var lower_value: F = @floatFromInt(lower);
+    // Use the greatest source-format number at or below the mathematical
+    // exclusive lower bound. Rounding up would incorrectly reject INT_MIN.
+    if (@as(i128, @intFromFloat(lower_value)) > lower)
+        lower_value = std.math.nextAfter(F, lower_value, -std.math.inf(F));
+    const lo = if (F == f32) try c.b.floatConst(lower_value) else try c.b.doubleConst(lower_value);
+    const hi = if (F == f32) try c.b.floatConst(@floatFromInt(upper)) else try c.b.doubleConst(@floatFromInt(upper));
+    const above = try c.w.fcmp(.normal, .ogt, value, lo.toValue(), "");
+    const below = try c.w.fcmp(.normal, .olt, value, hi.toValue(), "");
+    return c.w.bin(.@"and", above, below, "");
+}
+
+pub fn floatToInteger(c: anytype, n: N, value: B.Value, from: QualType, to: QualType) Error!void {
+    const ty = value.typeOfWip(c.w);
+    const bits = to.bitSizeof(c.tree.comp);
+    if ((ty != .float and ty != .double) or bits == 0 or bits > 64 or c.options.strict_fp)
+        return c.fail(n, "unsupported sanitized C floating-to-integer cast in this mode", .{});
+    const signed = to.signedness(c.tree.comp) == .signed;
+    const ok = if (ty == .float) try floatCastRange(f32, c, value, @intCast(bits), signed) else try floatCastRange(f64, c, value, @intCast(bits), signed);
+    const payload = try c.w.cast(.bitcast, value, try c.b.intType(ty.scalarBits(c.b)), "");
+    try guard(c, n, ok, "float_cast_overflow", &.{ try source(c, n), try descriptor(c, from), try descriptor(c, to) }, &.{payload});
+}
+
 /// Emit the recoverable handler call. The runtime determines whether it
 /// returns. Both paths must remain valid when linked to a recovering runtime.
 fn guard(c: anytype, n: N, ok: B.Value, comptime suffix: []const u8, fields: []const B.Constant, values: []const B.Value) Error!void {
