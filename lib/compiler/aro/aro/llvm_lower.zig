@@ -39,6 +39,8 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
     if (options.debug_lines) try Debug.init(&c);
     defer c.bindings.deinit(tree.comp.gpa);
     defer c.labels.deinit(tree.comp.gpa);
+    defer c.inline_definitions.deinit(tree.comp.gpa);
+    defer c.needed_inline.deinit(tree.comp.gpa);
     defer {
         var lists = c.prototypes.valueIterator();
         while (lists.next()) |list| list.deinit(tree.comp.gpa);
@@ -54,16 +56,29 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
         },
         else => {},
     };
+    for (tree.root_decls.items) |n| {
+        if (c.canDeferInline(n))
+            try c.inline_definitions.put(tree.comp.gpa, tree.tokSlice(n.get(tree).function.name_tok), n);
+    }
     try Aliases.declare(&c);
     for (tree.root_decls.items) |n| {
+        // An alias refers to its target by assembler spelling, without a C
+        // expression at which lookup() could request the definition.
+        for (tree.attr_map.attrs(n)) |ref| switch (tree.attr_map.get(ref).args) {
+            .alias => |target| try c.requireInline(target),
+            else => {},
+        };
         if (try Aliases.bindDeclaration(&c, n)) continue;
         switch (n.get(tree)) {
             .empty_decl, .static_assert, .typedef, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
             .variable => try Globals.variable(&c, n, false),
-            .function => |f| if (f.body) |body| try c.functionBody(n, body),
+            .function => |f| if (f.body) |body| {
+                if (!c.canDeferInline(n)) try c.functionBody(n, body);
+            },
             else => return c.unsupported(n),
         }
     }
+    while (c.needed_inline.pop()) |n| try c.functionBody(n, n.get(tree).function.body.?);
     try Aliases.resolve(&c);
 }
 
@@ -78,6 +93,8 @@ const Context = struct {
     bindings: std.AutoHashMapUnmanaged(Node.Index, Builder.Value) = .empty,
     labels: std.StringHashMapUnmanaged(Block) = .empty,
     prototypes: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
+    inline_definitions: std.StringHashMapUnmanaged(Node.Index) = .empty,
+    needed_inline: std.ArrayList(Node.Index) = .empty,
     compound_value: ?Builder.Value = null,
     terminated: bool = false,
     break_dest: ?Block = null,
@@ -107,9 +124,40 @@ const Context = struct {
     pub fn lookup(c: *Context, n: Node.Index) Error!Builder.Value {
         if (c.bindings.get(n)) |v| return v;
         return switch (n.get(c.tree)) {
-            .function => (try c.declareFunction(n)).toValue(c.b),
+            .function => |f| blk: {
+                try c.requireInline(c.tree.tokSlice(f.name_tok));
+                break :blk (try c.declareFunction(n)).toValue(c.b);
+            },
             else => c.fail(n, "unbound C declaration in object emission: {s}", .{@tagName(n.get(c.tree))}),
         };
+    }
+
+    fn canDeferInline(c: *const Context, n: Node.Index) bool {
+        const f = switch (n.get(c.tree)) {
+            .function => |f| f,
+            else => return false,
+        };
+        if (f.body == null or !f.static or !f.@"inline") return false;
+        if (!c.onlyAdvisoryAttrs(n)) return false;
+        if (c.prototypes.get(c.tree.tokSlice(f.name_tok))) |prototypes| {
+            for (prototypes.items) |p| if (!c.onlyAdvisoryAttrs(p)) return false;
+        }
+        return true;
+    }
+
+    // Retain declarations with emission-affecting attributes (for example,
+    // used or constructor), including attributes on an earlier prototype.
+    fn onlyAdvisoryAttrs(c: *const Context, n: Node.Index) bool {
+        for (c.tree.attr_map.attrs(n)) |ref| switch (c.tree.attr_map.get(ref).args) {
+            .unused, .deprecated, .warn_unused_result => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    fn requireInline(c: *Context, name: []const u8) Error!void {
+        if (c.inline_definitions.fetchRemove(name)) |entry|
+            try c.needed_inline.append(c.tree.comp.gpa, entry.value);
     }
 
     pub fn ty(c: *Context, qt: QualType, n: Node.Index) Error!Builder.Type {

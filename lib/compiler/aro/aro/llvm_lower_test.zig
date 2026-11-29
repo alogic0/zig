@@ -18,6 +18,7 @@ fn emit(source: []const u8, diagnostics: *std.Io.Writer, output: *std.Io.Writer)
         .environ_map = null,
     });
     defer comp.deinit();
+    comp.code_gen_options.emit_llvm_aliases = true;
     const file = try comp.addSourceFromBuffer("case.c", source);
     var pp = try Preprocessor.init(&comp, .{ .base_file = file.id });
     defer pp.deinit();
@@ -103,4 +104,44 @@ test "C SysV lowering diagnoses a packed aggregate before writing IR" {
     , &diagnostics.writer, &ir.writer));
     try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:2:") != null);
     try std.testing.expectEqualStrings("", ir.written());
+}
+
+test "C header emission keeps referenced internal inline chains and aliases" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\static inline int unused_arch_body(void) { __asm__ __volatile__("pause"); return 7; }
+        \\static inline int deep(int);
+        \\static inline int helper(int i) { return deep(i) + 3; }
+        \\static inline int deep(int i) { return i + 4; }
+        \\int (*callback)(int) = helper;
+        \\static inline int alias_body(int i) { return i + 5; }
+        \\int public_alias(int) __attribute__((alias("alias_body")));
+    , &diagnostics.writer, &ir.writer);
+    for ([_][]const u8{ "define internal i32 @helper(", "define internal i32 @deep(", "define internal i32 @alias_body(", "@public_alias = ", "@callback = " }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, ir.written(), "unused_arch_body") == null);
+}
+
+test "C header emission diagnoses a required unsupported internal inline definition" {
+    for ([_][]const u8{
+        "int entry(void) { return body(); }",
+        "int (*published)(void) = body;",
+        "int exported(void) __attribute__((alias(\"body\")));",
+    }) |use| {
+        var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer ir.deinit();
+        var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer diagnostics.deinit();
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{
+            "static inline int body(void) { __asm__ __volatile__(\"pause\"); return 7; }\n", use,
+        });
+        defer std.testing.allocator.free(source);
+        try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
+        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "fatal error:") != null);
+        try std.testing.expectEqualStrings("", ir.written());
+    }
 }
