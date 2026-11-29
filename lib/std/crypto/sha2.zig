@@ -292,7 +292,7 @@ fn Sha2x32(comptime iv: Iv32, digest_bits: comptime_int) type {
 
             var i: usize = 16;
             while (i < 64) : (i += 1) {
-                s[i] = s[i - 16] +% s[i - 7] +% (math.rotr(u32, s[i - 15], @as(u32, 7)) ^ math.rotr(u32, s[i - 15], @as(u32, 18)) ^ (s[i - 15] >> 3)) +% (math.rotr(u32, s[i - 2], @as(u32, 17)) ^ math.rotr(u32, s[i - 2], @as(u32, 19)) ^ (s[i - 2] >> 10));
+                s[i] = s[i - 16] +% s[i - 7] +% (rotateRight32(s[i - 15], 7) ^ rotateRight32(s[i - 15], 18) ^ (s[i - 15] >> 3)) +% (rotateRight32(s[i - 2], 17) ^ rotateRight32(s[i - 2], 19) ^ (s[i - 2] >> 10));
             }
 
             var v: [8]u32 = d.s;
@@ -364,11 +364,11 @@ fn Sha2x32(comptime iv: Iv32, digest_bits: comptime_int) type {
                 roundParam256(1, 2, 3, 4, 5, 6, 7, 0, 63),
             };
             inline for (round0) |r| {
-                v[r.h] = v[r.h] +% (math.rotr(u32, v[r.e], @as(u32, 6)) ^ math.rotr(u32, v[r.e], @as(u32, 11)) ^ math.rotr(u32, v[r.e], @as(u32, 25))) +% (v[r.g] ^ (v[r.e] & (v[r.f] ^ v[r.g]))) +% W[r.i] +% s[r.i];
+                v[r.h] = v[r.h] +% (rotateRight32(v[r.e], 6) ^ rotateRight32(v[r.e], 11) ^ rotateRight32(v[r.e], 25)) +% (v[r.g] ^ (v[r.e] & (v[r.f] ^ v[r.g]))) +% W[r.i] +% s[r.i];
 
                 v[r.d] = v[r.d] +% v[r.h];
 
-                v[r.h] = v[r.h] +% (math.rotr(u32, v[r.a], @as(u32, 2)) ^ math.rotr(u32, v[r.a], @as(u32, 13)) ^ math.rotr(u32, v[r.a], @as(u32, 22))) +% ((v[r.a] & (v[r.b] | v[r.c])) | (v[r.b] & v[r.c]));
+                v[r.h] = v[r.h] +% (rotateRight32(v[r.a], 2) ^ rotateRight32(v[r.a], 13) ^ rotateRight32(v[r.a], 22)) +% ((v[r.a] & (v[r.b] | v[r.c])) | (v[r.b] & v[r.c]));
             }
 
             for (&d.s, v) |*dv, vv| dv.* +%= vv;
@@ -387,6 +387,10 @@ const RoundParam256 = struct {
     h: usize,
     i: usize,
 };
+
+inline fn rotateRight32(value: u32, comptime bits: u5) u32 {
+    return (value >> bits) | (value << (0 -% bits));
+}
 
 fn roundParam256(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize, i: usize) RoundParam256 {
     return RoundParam256{
