@@ -241,6 +241,13 @@ fn checkAssembly(c: Case, clang: []const u8, libc: []const u8, list_path: []cons
         if (std.mem.find(u8, trace, "/usr/bin/as\"") != null) return error.HostAssemblerOnSDKRoute;
     }
     if (n != 23) return error.MuslAssemblyPopulationChanged;
+    try c.write("stack.s", ".text\n.globl marker\nmarker: ret\n.section .note.GNU-stack,\"x\",@progbits\n");
+    _ = try c.cc("stack-source", &.{ "stack.s", "-o", "stack.o" }, true);
+    _ = try c.run("stack-source-reference", &.{ "/usr/bin/as", "--64", "-o", "ref.o", "stack.s" }, true);
+    if (!std.mem.eql(u8, try c.read("ref.o"), try c.read("stack.o"))) return error.AssemblyStackMismatch;
+    _ = try c.cc("stack-override", &.{ "-Wa,--noexecstack", "stack.s", "-o", "stack.o" }, true);
+    _ = try c.run("stack-override-reference", &.{ "/usr/bin/as", "--64", "--noexecstack", "-o", "ref.o", "stack.s" }, true);
+    if (!std.mem.eql(u8, try c.read("ref.o"), try c.read("stack.o"))) return error.AssemblyStackMismatch;
     try c.write("amount.h", "#define BASE 7\n");
     try c.write("extra.inc", ".set extra, 3\n");
     try c.write("fixture.S", "#include \"amount.h\"\n#ifndef __ASSEMBLER__\n#error expected assembler preprocessor\n#endif\n.include \"extra.inc\"\n.text\n.globl answer\n.type answer,@function\nanswer:\nmov $(extra + BASE), %eax\nret\n");

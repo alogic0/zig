@@ -5581,7 +5581,8 @@ fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c
     const gas_deps = if (cpp) try std.fmt.allocPrint(arena, "{s}.as.d", .{object_path}) else deps;
     defer if (cpp) Io.Dir.cwd().deleteFile(comp.io, gas_deps) catch {};
     var as_argv = std.array_list.Managed([]const u8).init(arena);
-    try as_argv.appendSlice(&.{ gas.path, "--64", "--noexecstack", "--MD", gas_deps });
+    try as_argv.appendSlice(&.{ gas.path, "--64", "--MD", gas_deps });
+    var explicit_stack = false;
     if (!source.owner.strip) try as_argv.append("--gdwarf-4");
     var pp = std.array_list.Managed([]const u8).init(arena);
     if (cpp) {
@@ -5601,7 +5602,9 @@ fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c
                 };
                 var it = mem.splitScalar(u8, opts, ',');
                 while (it.next()) |v| {
-                    if (!mem.eql(u8, v, "--noexecstack") and !mem.eql(u8, v, "--fatal-warnings"))
+                    if (mem.eql(u8, v, "--noexecstack") or mem.eql(u8, v, "--execstack")) {
+                        explicit_stack = true;
+                    } else if (!mem.eql(u8, v, "--fatal-warnings"))
                         return comp.failCObj(c_object, "unsupported assembler option '{s}'", .{v});
                     try as_argv.append(v);
                 }
@@ -5626,7 +5629,38 @@ fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c
     try as_argv.appendSlice(&.{ "-o", object_path, input });
     errdefer Io.Dir.cwd().deleteFile(comp.io, object_path) catch {};
     try comp.runCObjectTool(arena, c_object, as_argv.items);
+    // GNU as --noexecstack overwrites even an explicit executable section in
+    // the source. Apply the SDK default only when the source omitted the note.
+    if (!explicit_stack) {
+        const has_note = hasAssemblyStackNote(comp.io, arena, object_path) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |e| return e,
+            else => return comp.failCObj(c_object, "reading assembler stack note: {t}", .{err}),
+        };
+        if (!has_note) {
+            try as_argv.insert(1, "--noexecstack");
+            try comp.runCObjectTool(arena, c_object, as_argv.items);
+        }
+    }
     if (cpp) try comp.recordGasIncludes(arena, man, c_object, gas_deps, input);
+}
+
+fn hasAssemblyStackNote(io: Io, arena: Allocator, object_path: []const u8) !bool {
+    const file = try Io.Dir.cwd().openFile(io, object_path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const header = try std.elf.Header.read(&reader.interface);
+    var sections = header.iterateSectionHeaders(&reader);
+    sections.index = header.shstrndx;
+    const strtab = try sections.next() orelse return error.MissingSectionNames;
+    const names = try arena.alloc(u8, std.math.cast(usize, strtab.sh_size) orelse return error.FileTooBig);
+    if (try file.readPositionalAll(io, names, strtab.sh_offset) != names.len) return error.EndOfStream;
+    sections.index = 0;
+    while (try sections.next()) |section| {
+        if (section.sh_name >= names.len) return error.InvalidSectionName;
+        if (mem.eql(u8, ".note.GNU-stack", mem.sliceTo(names[section.sh_name..], 0))) return true;
+    }
+    return false;
 }
 
 /// CPP and GAS can both discover includes. The generated .s is temporary and
