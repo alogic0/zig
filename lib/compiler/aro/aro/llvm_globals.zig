@@ -71,6 +71,9 @@ pub fn applySymbolAttrs(c: anytype, n: Node, g: Builder.Global.Index, internal: 
             .alignment => if (g.ptrConst(c.b).kind != .variable)
                 return c.fail(n, "unsupported C function alignment", .{}),
             .internal_linkage, .unused, .deprecated, .unavailable, .warn_unused_result => {},
+            // These declarations promise optimization opportunities or give
+            // format diagnostics. They do not alter a C call's ABI.
+            .leaf, .nothrow, .malloc, .format => {},
             .asm_label => return c.fail(n, "unsupported asm label in C object declaration", .{}),
             else => return c.fail(n, "unsupported C declaration attribute '{s}'", .{@tagName(attr.args)}),
         }

@@ -437,6 +437,41 @@ pub fn applyDeclAttrsExtra(
                     try wip.add(.{ .@"error" = msg });
                 },
                 .warn_unused_result => try wip.applyWarnUnusedResult(),
+                .leaf, .nothrow, .malloc => {
+                    if (!p.comp.strict_object_attributes) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{.function}) or try wip.argCount(0)) continue;
+                    try wip.add(switch (gnu_attr) {
+                        .leaf => .leaf,
+                        .nothrow => .nothrow,
+                        .malloc => .malloc,
+                        else => unreachable,
+                    });
+                },
+                .format => {
+                    if (!p.comp.strict_object_attributes) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{ .function, .function_pointer }) or try wip.argCount(3)) continue;
+                    const first = attr.args(wip)[0].node.get(&p.tree);
+                    if (first != .identifier_arg) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    const Archetype = @FieldType(@FieldType(Attribute.Args, "format"), "archetype");
+                    const name = Attribute.normalize(p.tree.tokSlice(first.identifier_arg.identifier_tok));
+                    const archetype = std.meta.stringToEnum(Archetype, name) orelse {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    };
+                    wip.current.arg_i = 1;
+                    const string_index = (try wip.arg(u32)) orelse continue;
+                    const first_to_check = (try wip.arg(u32)) orelse continue;
+                    try wip.add(.{ .format = .{ .archetype = archetype, .string_index = string_index, .first_to_check = first_to_check } });
+                },
                 .nonnull => try wip.applyNonnull(),
                 .transparent_union => try wip.applyTransparentUnion(),
                 .designated_init => {
