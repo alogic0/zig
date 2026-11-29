@@ -32,6 +32,7 @@ pub const Options = struct {
     stack_protector_all: bool = false,
     emit_required_stack_guards: bool = false,
     strict_fp: bool = false,
+    trapping_math: bool = false,
     debug_lines: bool = false,
     source_path: []const u8 = "",
     compilation_dir: []const u8 = "",

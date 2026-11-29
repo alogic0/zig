@@ -44,7 +44,7 @@ pub fn binary(c: anytype, n: N, tag: B.Function.Instruction.Tag, lhs: B.Value, r
     const ty = lhs.typeOfWip(c.w);
     const overload = try suffix(c, n, ty);
     return intrinsic(c, n, @tagName(tag), overload, ty, &.{
-        lhs, rhs, try metadata(c.b, "round.dynamic"), try metadata(c.b, "fpexcept.ignore"),
+        lhs, rhs, try metadata(c.b, "round.dynamic"), try metadata(c.b, if (c.options.trapping_math) "fpexcept.strict" else "fpexcept.ignore"),
     });
 }
 
@@ -56,7 +56,7 @@ pub fn compare(c: anytype, n: N, pred: B.FloatCondition, lhs: B.Value, rhs: B.Va
         else => unreachable,
     };
     return intrinsic(c, n, operation, try suffix(c, n, lhs.typeOfWip(c.w)), .i1, &.{
-        lhs, rhs, try metadata(c.b, @tagName(pred)), try metadata(c.b, "fpexcept.ignore"),
+        lhs, rhs, try metadata(c.b, @tagName(pred)), try metadata(c.b, if (c.options.trapping_math) "fpexcept.strict" else "fpexcept.ignore"),
     });
 }
 
@@ -67,7 +67,7 @@ pub fn cast(c: anytype, n: N, tag: B.Function.Instruction.Tag, value: B.Value, d
         return c.fail(n, "unsupported constrained conversion between long double and an integer", .{});
     var buf: [16]u8 = undefined;
     const overload = std.fmt.bufPrint(&buf, "{s}.{s}", .{ try suffix(c, n, dest), try suffix(c, n, src) }) catch unreachable;
-    const except = try metadata(c.b, "fpexcept.ignore");
+    const except = try metadata(c.b, if (c.options.trapping_math) "fpexcept.strict" else "fpexcept.ignore");
     return switch (tag) {
         .fpext, .fptosi, .fptoui => intrinsic(c, n, @tagName(tag), overload, dest, &.{ value, except }),
         .fptrunc, .sitofp, .uitofp => intrinsic(c, n, @tagName(tag), overload, dest, &.{ value, try metadata(c.b, "round.dynamic"), except }),

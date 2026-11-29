@@ -50,6 +50,7 @@ emit_ir: ?*const fn (*Driver, Source, *const Tree) Compilation.Error!void = null
 sanitize_undefined: bool = false,
 stack_protection: enum { none, strong, all } = .none,
 strict_fp: bool = false,
+trapping_math: bool = false,
 assembler_cpp: bool = false,
 
 inputs: std.ArrayList(Source) = .empty,
@@ -475,6 +476,10 @@ pub fn parseArgs(
                 d.comp.disable_library_builtins = true;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fbuiltin")) {
                 d.comp.disable_library_builtins = false;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-ftrapping-math")) {
+                d.trapping_math = true;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fno-trapping-math")) {
+                d.trapping_math = false;
             } else if (d.emit_ir != null and (mem.eql(u8, arg, "-frounding-math") or
                 mem.eql(u8, arg, "-fexcess-precision=standard") or mem.eql(u8, arg, "-ffp-contract=off")))
             {
