@@ -45,15 +45,7 @@ pub fn init(arena: std.mem.Allocator, io: Io, path: []const u8) !Provider {
     const resolved = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
     const file = try Io.Dir.openFileAbsolute(io, resolved, .{});
     defer file.close(io);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var reader = file.reader(io, &.{});
-    var buffer: [32768]u8 = undefined;
-    while (true) {
-        const n = try reader.interface.readSliceShort(&buffer);
-        hash.update(buffer[0..n]);
-        if (n < buffer.len) break;
-    }
-    return .{ .path = resolved, .sha256 = hash.finalResult() };
+    return .{ .path = resolved, .sha256 = try @import("zllvm_file_digest.zig").digest(file, io) };
 }
 
 pub fn addToCacheHash(provider: Provider, hash: *std.Build.Cache.HashHelper) void {
