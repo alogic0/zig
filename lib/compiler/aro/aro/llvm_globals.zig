@@ -1,0 +1,182 @@
+const std = @import("std");
+const Builder = std.zig.llvm.Builder;
+const Compilation = @import("Compilation.zig");
+const Tree = @import("Tree.zig");
+const QualType = @import("TypeStore.zig").QualType;
+const Interner = @import("../backend.zig").Interner;
+const Node = Tree.Node.Index;
+const Error = Compilation.Error;
+
+/// Merge redeclarations onto the same LLVM global. A block-scope static has a
+/// separate identity even when an outer variable has the same C spelling.
+pub fn variable(c: anytype, n: Node, local_static: bool) Error!void {
+    const decl = n.get(c.tree).variable;
+    if (decl.thread_local or decl.storage_class == .register)
+        return c.fail(n, "unsupported C object storage class", .{});
+    const name = if (local_static)
+        try c.b.strtabStringFmt(".aro.static.{d}", .{@backingInt(n)})
+    else
+        try c.b.strtabString(c.tree.tokSlice(decl.name_tok));
+
+    // A tentative/incomplete array can be completed by another declaration.
+    const qt = if (decl.definition) |d| d.get(c.tree).variable.qt else decl.qt;
+    const ty = try c.ty(qt, n);
+    const object = if (c.b.getGlobal(name)) |existing| blk: {
+        const info = existing.ptrConst(c.b);
+        if (info.kind != .variable or info.type != ty)
+            return c.fail(n, "incompatible redeclaration of C object '{s}'", .{c.tree.tokSlice(decl.name_tok)});
+        break :blk info.kind.variable;
+    } else try c.b.addVariable(name, ty, .default);
+    const g = object.ptrConst(c.b).global;
+    const defines = decl.storage_class != .@"extern" and decl.definition == null;
+    try applySymbolAttrs(c, n, g, local_static or decl.storage_class == .static, defines);
+    object.setMutability(if (readOnly(qt, c.tree.comp)) .constant else .global, c.b);
+    const existing_align = object.getAlignment(c.b).toByteUnits() orelse 0;
+    object.setAlignment(.fromByteUnits(@max(existing_align, objectAlignment(c.tree, n, qt))), c.b);
+    try c.bind(n, g.toValue());
+    if (decl.initializer) |init| {
+        try object.setInitializer(try initializer(c, init, qt), c.b);
+    } else if (defines and object.ptrConst(c.b).init == .no_init) {
+        try object.setInitializer(try c.b.zeroInitConst(ty), c.b);
+    }
+}
+
+/// Apply attributes at the declaration, where diagnostics can name the C
+/// construct. Preserve prior internal linkage across a later extern prototype.
+pub fn applySymbolAttrs(c: anytype, n: Node, g: Builder.Global.Index, internal: bool, definition: bool) Error!void {
+    const am = &c.tree.attr_map;
+    if (internal or am.hasAttribute(n, .internal_linkage))
+        g.setLinkage(.internal, c.b);
+    for (am.attrs(n)) |ref| {
+        const attr = am.get(ref);
+        switch (attr.args) {
+            .visibility => |visibility| {
+                if (g.ptrConst(c.b).linkage != .internal)
+                    g.setVisibility(switch (visibility) {
+                        .default => .default,
+                        .hidden => .hidden,
+                        .protected => .protected,
+                    }, c.b);
+            },
+            .weak => {
+                if (g.ptrConst(c.b).kind == .alias) {
+                    if (g.ptrConst(c.b).linkage == .internal) return c.fail(n, "C weak alias requires external linkage", .{});
+                    g.setLinkage(.weak, c.b);
+                } else if (definition or g.ptrConst(c.b).linkage == .internal) {
+                    return c.fail(n, "unsupported C weak definition", .{});
+                } else g.setLinkage(.extern_weak, c.b);
+            },
+            .alias => if (g.ptrConst(c.b).kind != .alias)
+                return c.fail(n, "unexpected C alias attribute on a definition", .{}),
+            .alignment => if (g.ptrConst(c.b).kind != .variable)
+                return c.fail(n, "unsupported C function alignment", .{}),
+            .internal_linkage, .unused, .deprecated, .unavailable, .warn_unused_result => {},
+            else => return c.fail(n, "unsupported C declaration attribute '{s}'", .{@tagName(attr.args)}),
+        }
+    }
+}
+
+fn objectAlignment(tree: *const Tree, n: Node, qt: QualType) u64 {
+    const comp = tree.comp;
+    const requested = tree.attr_map.requestedAlignment(n, comp) orelse 0;
+    const natural = qt.alignof(comp);
+    // The x86-64 SysV ABI raises alignment for standalone arrays of at
+    // least 16 bytes. This is an object requirement, not element alignment.
+    if (comp.target.cpu.arch == .x86_64 and comp.target.os.tag == .linux and
+        qt.is(comp, .array) and (qt.sizeofOrNull(comp) orelse 0) >= 16)
+        return @max(16, natural, requested);
+    return @max(natural, requested);
+}
+
+fn readOnly(qt: QualType, comp: *const Compilation) bool {
+    var cur = qt;
+    var immutable = false;
+    while (true) {
+        if (cur.@"volatile") return false;
+        immutable = immutable or cur.@"const";
+        cur = switch (cur.type(comp)) {
+            .array => |a| a.elem,
+            .typedef => |t| t.base,
+            .typeof => |t| t.base,
+            else => return immutable,
+        };
+    }
+}
+
+pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
+    const comp = c.tree.comp;
+    const ty = try c.ty(qt, n);
+    const node = n.get(c.tree);
+    switch (node) {
+        .default_init_expr => return c.b.zeroInitConst(ty),
+        .array_init_expr, .string_literal_expr => {
+            const array = qt.get(comp, .array) orelse return c.fail(n, "unsupported C string or array initializer", .{});
+            const len = switch (array.len) {
+                .fixed, .static => |length| std.math.cast(usize, length) orelse return error.OutOfMemory,
+                else => return c.fail(n, "C array requires a constant bound", .{}),
+            };
+            if (node == .string_literal_expr) {
+                const literal = c.tree.value_map.get(n) orelse return c.fail(n, "missing C string initializer", .{});
+                if (!literal.is(.bytes, comp) or array.elem.sizeof(comp) != 1)
+                    return c.fail(n, "unsupported C string element type", .{});
+                const bytes = literal.toBytes(comp);
+                // C permits omission of the final NUL in an exactly sized array.
+                if (bytes.len > len and (bytes.len - len != 1 or bytes[len] != 0))
+                    return c.fail(n, "C string exceeds its destination array", .{});
+                const data = try comp.gpa.alloc(u8, len);
+                defer comp.gpa.free(data);
+                const count = @min(len, bytes.len);
+                @memcpy(data[0..count], bytes[0..count]);
+                @memset(data[count..], 0);
+                return c.b.stringConst(try c.b.string(data));
+            }
+            const elements = try comp.gpa.alloc(Builder.Constant, len);
+            defer comp.gpa.free(elements);
+            var offset: usize = 0;
+            for (node.array_init_expr.items) |item| {
+                const child = item.get(c.tree);
+                if (child == .array_filler_expr) {
+                    const count = child.array_filler_expr.count;
+                    if (count > elements.len - offset) return c.fail(item, "invalid C array initializer length", .{});
+                    const end = offset + @as(usize, @intCast(count));
+                    @memset(elements[offset..end], try c.b.zeroInitConst(ty.childType(c.b)));
+                    offset = end;
+                } else {
+                    if (offset == elements.len) return c.fail(item, "too many C array initializers", .{});
+                    elements[offset] = try initializer(c, item, array.elem);
+                    offset += 1;
+                }
+            }
+            if (offset != elements.len) return c.fail(n, "incomplete C array initializer", .{});
+            return c.b.arrayConst(ty, elements);
+        },
+        else => {},
+    }
+    if (c.tree.value_map.get(n)) |v| {
+        if (ty.isPointer(c.b) and v.is(.pointer, comp)) {
+            const ref = comp.interner.get(v.ref()).pointer;
+            const ptr = (try c.lookup(@fromBackingInt(ref.node))).toConst() orelse
+                return c.fail(n, "C static initializer requires a constant address", .{});
+            var storage: Interner.Tag.Int.BigIntSpace = undefined;
+            const offset = comp.interner.get(ref.offset).toBigInt(&storage);
+            if (!offset.fitsInTwosComp(.signed, 64))
+                return c.fail(n, "C address offset exceeds pointer size", .{});
+            if (offset.eqlZero()) return ptr;
+            return c.b.gepConst(.normal, .i8, ptr, null, &.{try c.b.bigIntConst(.i64, offset)});
+        }
+        if (ty.isInteger(c.b) and v.is(.int, comp)) {
+            var storage: Interner.Tag.Int.BigIntSpace = undefined;
+            const integer = comp.interner.get(v.ref()).toBigInt(&storage);
+            const bits = ty.scalarBits(c.b);
+            if (!integer.fitsInTwosComp(.signed, bits) and !integer.fitsInTwosComp(.unsigned, bits))
+                return c.fail(n, "C initializer exceeds its integer representation", .{});
+            return c.b.bigIntConst(ty, integer);
+        }
+        if (ty == .float and v.is(.float, comp)) return c.b.floatConst(v.toFloat(f32, comp));
+        if (ty == .double and v.is(.float, comp)) return c.b.doubleConst(v.toFloat(f64, comp));
+    }
+    // Aro deliberately omits null pointer values from its constant map.
+    if (ty.isPointer(c.b) and ((node == .cast and node.cast.kind == .null_to_pointer) or node == .nullptr_literal))
+        return c.b.nullConst(ty);
+    return c.fail(n, "unsupported C static initializer '{s}'", .{@tagName(node)});
+}

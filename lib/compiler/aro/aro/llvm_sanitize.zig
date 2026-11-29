@@ -1,0 +1,185 @@
+//! Runtime guards for the SDK's full C undefined-behavior sanitizer.
+//! Descriptor and argument layouts follow the UBSan ABI consumed by
+//! lib/ubsan_rt.zig. Keep check generation separate from C value conversion.
+const std = @import("std");
+const B = std.zig.llvm.Builder;
+const N = @import("Tree.zig").Node.Index;
+const Tree = @import("Tree.zig");
+const QualType = @import("TypeStore.zig").QualType;
+const Error = @import("Compilation.zig").Error;
+
+fn structure(c: anytype, fields: []const B.Constant) Error!B.Constant {
+    const types = try c.tree.comp.gpa.alloc(B.Type, fields.len);
+    defer c.tree.comp.gpa.free(types);
+    for (fields, types) |field, *ty| ty.* = field.typeOf(c.b);
+    return c.b.structConst(try c.b.structType(.normal, types), fields);
+}
+
+fn data(c: anytype, name: B.StrtabString, init: B.Constant, mutability: B.Mutability) Error!B.Constant {
+    if (c.b.getGlobal(name)) |g| return g.toConst();
+    const object = try c.b.addVariable(name, init.typeOf(c.b), .default);
+    object.ptr(c.b).global.setLinkage(.private, c.b);
+    object.setMutability(mutability, c.b);
+    try object.setInitializer(init, c.b);
+    return object.toConst(c.b);
+}
+
+fn source(c: anytype, n: N) Error!B.Constant {
+    // Clang diagnoses a subscript at the start of its base expression.
+    var origin = n;
+    if (n.get(c.tree) == .array_access_expr) {
+        origin = n.get(c.tree).array_access_expr.base;
+        while (origin.get(c.tree) == .cast and origin.get(c.tree).cast.implicit)
+            origin = origin.get(c.tree).cast.operand;
+    }
+    const loc = origin.loc(c.tree).expand(c.tree.comp);
+    const filename_z = try c.tree.comp.gpa.dupeSentinel(u8, loc.path, 0);
+    defer c.tree.comp.gpa.free(filename_z);
+    const str = try c.b.string(filename_z[0 .. filename_z.len + 1]);
+    const filename = try data(c, try c.b.strtabStringFmt(".c.ubsan.filename.{d}", .{@backingInt(str)}), try c.b.stringConst(str), .constant);
+    return structure(c, &.{ filename, try c.b.intConst(.i32, loc.line_no), try c.b.intConst(.i32, loc.col) });
+}
+
+fn descriptor(c: anytype, qt: QualType) Error!B.Constant {
+    const comp = c.tree.comp;
+    const int_ty = qt.isRealInt(comp);
+    const kind: u16 = if (int_ty) 0 else if (qt.isFloat(comp)) 1 else 0xffff;
+    const info: u16 = if (int_ty)
+        (@as(u16, std.math.log2_int(u64, qt.bitSizeof(comp))) << 1) | @intFromBool(qt.signedness(comp) == .signed)
+    else if (kind == 1) @intCast(qt.bitSizeof(comp)) else 0;
+    var name: std.Io.Writer.Allocating = .init(comp.gpa);
+    defer name.deinit();
+    name.writer.writeByte('\'') catch return error.OutOfMemory;
+    qt.print(comp, &name.writer) catch return error.OutOfMemory;
+    name.writer.writeAll("'\x00") catch return error.OutOfMemory;
+    // UBSan prints arrays as 'int[N]'; Aro's declarator printer places a
+    // space before the first dimension for an anonymous array declarator.
+    const display_name = try std.mem.replaceOwned(u8, comp.gpa, name.written(), " [", "[");
+    defer comp.gpa.free(display_name);
+    const str = try c.b.string(display_name);
+    const desc = try structure(c, &.{ try c.b.intConst(.i16, kind), try c.b.intConst(.i16, info), try c.b.stringConst(str) });
+    return data(c, try c.b.strtabStringFmt(".c.ubsan.type.{d}.{d}.{d}", .{ @backingInt(str), kind, info }), desc, .constant);
+}
+
+fn intptr(c: anytype) Error!B.Type {
+    return c.b.intType(c.tree.comp.target.ptrBitWidth());
+}
+
+fn handle(c: anytype, n: N, val: B.Value) Error!B.Value {
+    const ty = val.typeOfWip(c.w);
+    const word = try intptr(c);
+    if (ty.isPointer(c.b)) return c.w.cast(.ptrtoint, val, word, "");
+    if (!ty.isInteger(c.b) or ty.scalarBits(c.b) > word.scalarBits(c.b))
+        return c.fail(n, "unsupported wide C sanitizer operand", .{});
+    return c.w.cast(.zext, val, word, "");
+}
+
+/// Emit the recoverable handler call. The runtime determines whether it
+/// returns. Both paths must remain valid when linked to a recovering runtime.
+fn guard(c: anytype, n: N, ok: B.Value, comptime suffix: []const u8, fields: []const B.Constant, values: []const B.Value) Error!void {
+    const meta = try structure(c, fields);
+    // A single C expression can need multiple guards (such as index bounds,
+    // address overflow and alignment). Each report kind owns its own record.
+    const nm = try c.b.strtabStringFmt(".c.ubsan." ++ suffix ++ ".{d}.{d}", .{ @backingInt(n), @backingInt(meta) });
+    const arg0 = try data(c, nm, meta, .global);
+    const handler_name = try c.b.strtabString("__ubsan_handle_" ++ suffix);
+    var arg_types: [3]B.Type = undefined;
+    arg_types[0] = try c.b.ptrType(.default);
+    for (arg_types[1..][0..values.len]) |*ty| ty.* = try intptr(c);
+    const fn_ty = try c.b.fnType(.void, arg_types[0 .. values.len + 1], .normal);
+    const handler = if (c.b.getGlobal(handler_name)) |existing| blk: {
+        if (existing.typeOf(c.b) != fn_ty or existing.ptrConst(c.b).kind != .function)
+            return c.fail(n, "conflicting UBSan handler declaration", .{});
+        break :blk existing.toValue();
+    } else (try c.b.addFunction(fn_ty, handler_name, .default)).toValue(c.b);
+
+    const bad = try c.w.block(1, "ubsan.report");
+    const cont = try c.w.block(2, "ubsan.cont");
+    _ = try c.w.brCond(ok, cont, bad, .none);
+    c.enter(bad);
+    var args: [3]B.Value = undefined;
+    args[0] = arg0.toValue();
+    for (values, args[1..][0..values.len]) |val, *arg| arg.* = try handle(c, n, val);
+    _ = try c.w.call(.normal, .ccc, .none, fn_ty, handler, args[0 .. values.len + 1], "");
+    _ = try c.w.br(cont);
+    c.enter(cont);
+}
+
+pub fn arithmetic(c: anytype, n: N, op: B.Function.Instruction.Tag, lhs: B.Value, rhs: B.Value, qt: QualType) Error!B.Value {
+    const ty = lhs.typeOfWip(c.w);
+    const intrinsic: B.Intrinsic = switch (op) {
+        .add => .@"sadd.with.overflow",
+        .sub => .@"ssub.with.overflow",
+        .mul => .@"smul.with.overflow",
+        else => unreachable,
+    };
+    const pair = try c.w.callIntrinsic(.normal, .none, intrinsic, &.{ty}, &.{ lhs, rhs }, "");
+    const result = try c.w.extractValue(pair, &.{0}, "");
+    const ok = try c.w.not(try c.w.extractValue(pair, &.{1}, ""), "");
+    const fields = [_]B.Constant{ try source(c, n), try descriptor(c, qt) };
+    switch (op) {
+        .add => try guard(c, n, ok, "add_overflow", &fields, &.{ lhs, rhs }),
+        .sub => try guard(c, n, ok, "sub_overflow", &fields, &.{ lhs, rhs }),
+        .mul => try guard(c, n, ok, "mul_overflow", &fields, &.{ lhs, rhs }),
+        else => unreachable,
+    }
+    return result;
+}
+
+pub fn negation(c: anytype, n: N, x: B.Value, qt: QualType) Error!B.Value {
+    const ty = x.typeOfWip(c.w);
+    const zero = try c.b.intValue(ty, 0);
+    const pair = try c.w.callIntrinsic(.normal, .none, .@"ssub.with.overflow", &.{ty}, &.{ zero, x }, "");
+    const result = try c.w.extractValue(pair, &.{0}, "");
+    const ok = try c.w.not(try c.w.extractValue(pair, &.{1}, ""), "");
+    try guard(c, n, ok, "negate_overflow", &.{ try source(c, n), try descriptor(c, qt) }, &.{x});
+    return result;
+}
+
+pub fn bounds(c: anytype, n: N, array_qt: QualType, index_qt: QualType, index: B.Value, one_past: bool) Error!void {
+    const arr = array_qt.get(c.tree.comp, .array) orelse return;
+    const len = switch (arr.len) {
+        .fixed, .static => |len| len,
+        else => return c.fail(n, "unsupported dynamically bounded C sanitizer access", .{}),
+    };
+    const word = try intptr(c);
+    // Widen narrow indexes with the source signedness before comparing with
+    // size_t, so negative signed indexes fail the unsigned bounds check.
+    const bits = index.typeOfWip(c.w).scalarBits(c.b);
+    const check_ty = if (bits > word.scalarBits(c.b)) index.typeOfWip(c.w) else word;
+    const idx = try c.w.cast(if (index_qt.signedness(c.tree.comp) == .signed) .sext else .zext, index, check_ty, "");
+    const ok = try c.w.icmp(if (one_past) .ule else .ult, idx, try c.b.intValue(check_ty, len), "");
+    try guard(c, n, ok, "out_of_bounds", &.{ try source(c, n), try descriptor(c, array_qt), try descriptor(c, index_qt) }, &.{index});
+}
+
+pub fn pointerAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, is_store: bool) Error!void {
+    const word = try intptr(c);
+    const addr = try c.w.cast(.ptrtoint, ptr, word, "");
+    const zero = try c.b.intValue(word, 0);
+    var ok = try c.w.icmp(.ne, addr, zero, "");
+    const alignment = qt.alignof(c.tree.comp);
+    if (alignment > 1) {
+        const low = try c.w.bin(.@"and", addr, try c.b.intValue(word, alignment - 1), "");
+        ok = try c.w.bin(.@"and", ok, try c.w.icmp(.eq, low, zero, ""), "");
+    }
+    try guard(c, n, ok, "type_mismatch_v1", &.{
+        try source(c, n), try descriptor(c, qt), try c.b.intConst(.i8, @ctz(alignment)), try c.b.intConst(.i8, @intFromBool(is_store)),
+    }, &.{addr});
+}
+
+pub fn pointerOffset(c: anytype, n: N, ptr: B.Value, idx: B.Value, size: u64, subtract: bool) Error!void {
+    const word = try intptr(c);
+    const zero = try c.b.intValue(word, 0);
+    const stride = try c.b.intValue(word, size);
+    const factor = if (subtract) try c.w.neg(stride, "") else stride;
+    const pair = try c.w.callIntrinsic(.normal, .none, .@"smul.with.overflow", &.{word}, &.{ idx, factor }, "");
+    const offset = try c.w.extractValue(pair, &.{0}, "");
+    const ok_product = try c.w.not(try c.w.extractValue(pair, &.{1}, ""), "");
+    const base = try c.w.cast(.ptrtoint, ptr, word, "");
+    const result = try c.w.bin(.add, base, offset, "");
+    const nullness = try c.w.icmp(.eq, try c.w.icmp(.ne, base, zero, ""), try c.w.icmp(.ne, result, zero, ""), "");
+    const positive = try c.w.icmp(.sge, offset, zero, "");
+    const ordered = try c.w.select(.normal, positive, try c.w.icmp(.uge, result, base, ""), try c.w.icmp(.ult, result, base, ""), "");
+    const ok = try c.w.bin(.@"and", nullness, try c.w.bin(.@"and", ok_product, ordered, ""), "");
+    try guard(c, n, ok, "pointer_overflow", &.{try source(c, n)}, &.{ base, result });
+}

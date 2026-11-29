@@ -1,0 +1,398 @@
+//! Lower a typed C translation unit into an LLVM Builder owned by the driver.
+//! The caller publishes the module only after the entire unit has succeeded.
+const std = @import("std");
+const Builder = std.zig.llvm.Builder;
+const Tree = @import("Tree.zig");
+const Node = Tree.Node;
+const QualType = @import("TypeStore.zig").QualType;
+const Compilation = @import("Compilation.zig");
+const Expr = @import("llvm_expr.zig");
+const Globals = @import("llvm_globals.zig");
+const Debug = @import("llvm_debug.zig");
+const Aliases = @import("llvm_aliases.zig");
+const Error = Compilation.Error;
+const Wip = Builder.WipFunction;
+const Block = @TypeOf(@as(Wip.Cursor, undefined).block);
+const Switch = struct {
+    const Case = struct { value: Builder.Constant, dest: Block };
+    cases: std.ArrayList(Case) = .empty,
+    default: ?Block = null,
+    qt: QualType,
+};
+
+pub fn lower(tree: *const Tree, builder: *Builder) Error!void {
+    return lowerWithOptions(tree, builder, .{});
+}
+
+pub const Options = struct {
+    sanitize_undefined: bool = false,
+    debug_lines: bool = false,
+    source_path: []const u8 = "",
+    compilation_dir: []const u8 = "",
+};
+
+pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) Error!void {
+    var c: Context = .{ .tree = tree, .b = builder, .options = options };
+    if (options.debug_lines) try Debug.init(&c);
+    defer c.bindings.deinit(tree.comp.gpa);
+    defer c.labels.deinit(tree.comp.gpa);
+    defer {
+        var lists = c.prototypes.valueIterator();
+        while (lists.next()) |list| list.deinit(tree.comp.gpa);
+        c.prototypes.deinit(tree.comp.gpa);
+    }
+    // A declaration in a header may set linkage/visibility for a later
+    // definition. Leave unused prototypes lazy, including opaque ABI types.
+    for (tree.root_decls.items) |n| switch (n.get(tree)) {
+        .function => |f| if (f.body == null and (f.static or tree.attr_map.attrs(n).len != 0)) {
+            const item = try c.prototypes.getOrPut(tree.comp.gpa, tree.tokSlice(f.name_tok));
+            if (!item.found_existing) item.value_ptr.* = .empty;
+            try item.value_ptr.append(tree.comp.gpa, n);
+        },
+        else => {},
+    };
+    try Aliases.declare(&c);
+    for (tree.root_decls.items) |n| {
+        if (try Aliases.bindDeclaration(&c, n)) continue;
+        switch (n.get(tree)) {
+            .empty_decl, .static_assert, .typedef, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
+            .variable => try Globals.variable(&c, n, false),
+            .function => |f| if (f.body) |body| try c.functionBody(n, body),
+            else => return c.unsupported(n),
+        }
+    }
+    try Aliases.resolve(&c);
+}
+
+const Context = struct {
+    tree: *const Tree,
+    b: *Builder,
+    options: Options,
+    debug_unit: ?Builder.Metadata = null,
+    debug_scope: ?Builder.Metadata = null,
+    debug_scope_path: []const u8 = "",
+    w: *Wip = undefined,
+    bindings: std.AutoHashMapUnmanaged(Node.Index, Builder.Value) = .empty,
+    labels: std.StringHashMapUnmanaged(Block) = .empty,
+    prototypes: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
+    compound_value: ?Builder.Value = null,
+    terminated: bool = false,
+    break_dest: ?Block = null,
+    continue_dest: ?Block = null,
+    current_switch: ?*Switch = null,
+
+    pub fn fail(c: *Context, n: Node.Index, comptime fmt: []const u8, args: anytype) Error {
+        const msg = std.fmt.allocPrint(c.tree.comp.gpa, fmt, args) catch return error.OutOfMemory;
+        defer c.tree.comp.gpa.free(msg);
+        const loc = c.tree.tokens.items(.loc)[n.tok(c.tree)];
+        c.tree.comp.diagnostics.add(.{
+            .text = msg,
+            .kind = .@"fatal error",
+            .location = loc.expand(c.tree.comp),
+        }) catch return error.OutOfMemory;
+        return error.FatalError;
+    }
+
+    fn unsupported(c: *Context, n: Node.Index) Error {
+        return c.fail(n, "C object emission does not support {s}", .{@tagName(n.get(c.tree))});
+    }
+
+    pub fn bind(c: *Context, n: Node.Index, ptr: Builder.Value) Error!void {
+        try c.bindings.put(c.tree.comp.gpa, n, ptr);
+    }
+
+    pub fn lookup(c: *Context, n: Node.Index) Error!Builder.Value {
+        if (c.bindings.get(n)) |v| return v;
+        return switch (n.get(c.tree)) {
+            .function => (try c.declareFunction(n)).toValue(c.b),
+            else => c.fail(n, "unbound C declaration in object emission: {s}", .{@tagName(n.get(c.tree))}),
+        };
+    }
+
+    pub fn ty(c: *Context, qt: QualType, n: Node.Index) Error!Builder.Type {
+        return switch (qt.base(c.tree.comp).type) {
+            .void => .void,
+            .bool => .i1,
+            .int => |i| c.b.intType(i.bits(c.tree.comp)),
+            .pointer => c.b.ptrType(.default),
+            .float => |f| switch (f.bits(c.tree.comp)) {
+                32 => .float,
+                64 => .double,
+                else => c.fail(n, "unsupported C floating-point type", .{}),
+            },
+            .@"enum" => |e| c.ty(e.tag orelse return c.fail(n, "incomplete enum", .{}), n),
+            .array => |a| switch (a.len) {
+                .fixed, .static => |len| c.b.arrayType(len, try c.ty(a.elem, n)),
+                else => c.fail(n, "unsupported incomplete or variably sized C array", .{}),
+            },
+            .func => |f| blk: {
+                switch (f.cc) {
+                    .default, .cdecl, .sysv_abi => {},
+                    else => return c.fail(n, "unsupported C calling convention {s}", .{@tagName(f.cc)}),
+                }
+                const params = try c.tree.comp.gpa.alloc(Builder.Type, f.params.len);
+                defer c.tree.comp.gpa.free(params);
+                for (f.params, params) |param, *t| t.* = try c.ty(param.qt, n);
+                break :blk c.b.fnType(try c.ty(f.return_type, n), params, switch (f.kind) {
+                    .normal => .normal,
+                    .variadic => .vararg,
+                    .old_style => return c.fail(n, "unsupported old-style C function", .{}),
+                });
+            },
+            else => |t| c.fail(n, "unsupported C object type {s}", .{@tagName(t)}),
+        };
+    }
+
+    fn declareFunction(c: *Context, n: Node.Index) Error!Builder.Function.Index {
+        const f = n.get(c.tree).function;
+        const signature = try c.ty(f.qt, n);
+        const name = try c.b.strtabString(c.tree.tokSlice(f.name_tok));
+        const idx = if (c.b.getGlobal(name)) |existing| switch (existing.ptrConst(c.b).kind) {
+            .function => |idx| if (idx.typeOf(c.b) == signature) idx else return c.fail(n, "incompatible C function redeclaration", .{}),
+            else => return c.fail(n, "C function conflicts with an existing object", .{}),
+        } else try c.b.addFunction(signature, name, .default);
+        // A later extern declaration inherits internal linkage from a visible static one.
+        const g = idx.ptr(c.b).global;
+        if (c.prototypes.get(c.tree.tokSlice(f.name_tok))) |decls| {
+            for (decls.items) |decl| {
+                const proto = decl.get(c.tree).function;
+                try Globals.applySymbolAttrs(c, decl, g, proto.static, f.body != null);
+            }
+        }
+        try Globals.applySymbolAttrs(c, n, g, f.static or g.ptrConst(c.b).linkage == .internal, f.body != null);
+        try c.bind(n, idx.toValue(c.b));
+        return idx;
+    }
+
+    fn functionBody(c: *Context, n: Node.Index, body: Node.Index) Error!void {
+        const f = n.get(c.tree).function;
+        if (f.@"inline" and !f.static) return c.fail(n, "external inline definition is unsupported", .{});
+        const idx = try c.declareFunction(n);
+        var wip = try Wip.init(c.b, .{ .function = idx, .strip = !c.options.debug_lines });
+        defer wip.deinit();
+        c.w = &wip;
+        c.labels.clearRetainingCapacity();
+        c.enter(try wip.block(0, "entry"));
+        if (c.options.debug_lines) try Debug.function(c, n, idx);
+        const signature = f.qt.base(c.tree.comp).type.func;
+        for (signature.params, 0..) |p, i| {
+            const pn = p.node.unpack() orelse continue;
+            const slot = try c.localSlot(pn, p.qt);
+            _ = try wip.store(.normal, wip.arg(@intCast(i)), slot, .fromByteUnits(p.qt.alignof(c.tree.comp)));
+        }
+        try c.statement(body);
+        if (!c.terminated) {
+            if (signature.return_type.base(c.tree.comp).type == .void) {
+                _ = try wip.retVoid();
+            } else {
+                _ = try wip.ret(try c.b.undefValue(try c.ty(signature.return_type, n)));
+            }
+        }
+        for (wip.blocks.items) |*bb| bb.incoming = bb.branches;
+        try wip.finish();
+    }
+
+    fn localSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
+        // Hoist the storage to entry so a goto can bypass its initialization
+        // without also bypassing the address definition.
+        const saved = c.w.cursor;
+        const alignment = c.tree.attr_map.requestedAlignment(n, c.tree.comp) orelse qt.alignof(c.tree.comp);
+        c.w.cursor = .{ .block = .entry };
+        const ptr = try c.w.alloca(.normal, try c.ty(qt, n), .none, .fromByteUnits(alignment), .default, "");
+        c.w.cursor = saved;
+        if (saved.block == .entry) c.w.cursor.instruction += 1;
+        try c.bind(n, ptr);
+        return ptr;
+    }
+
+    pub fn enter(c: *Context, block: Block) void {
+        c.w.cursor = .{ .block = block };
+        c.terminated = false;
+    }
+
+    fn jump(c: *Context, dest: Block) Error!void {
+        if (!c.terminated) _ = try c.w.br(dest);
+        c.terminated = true;
+    }
+
+    fn label(c: *Context, tok: Tree.TokenIndex) Error!Block {
+        const name = c.tree.tokSlice(tok);
+        const gop = try c.labels.getOrPut(c.tree.comp.gpa, name);
+        if (!gop.found_existing) gop.value_ptr.* = try c.w.block(0, name);
+        return gop.value_ptr.*;
+    }
+
+    pub fn condition(c: *Context, n: Node.Index, yes: Block, no: Block) Error!void {
+        switch (n.get(c.tree)) {
+            .paren_expr => |u| return c.condition(u.operand, yes, no),
+            .bool_not_expr => |u| return c.condition(u.operand, no, yes),
+            .bool_and_expr => |bin| {
+                const rhs = try c.w.block(0, "and.rhs");
+                try c.condition(bin.lhs, rhs, no);
+                c.enter(rhs);
+                try c.condition(bin.rhs, yes, no);
+            },
+            .bool_or_expr => |bin| {
+                const rhs = try c.w.block(0, "or.rhs");
+                try c.condition(bin.lhs, yes, rhs);
+                c.enter(rhs);
+                try c.condition(bin.rhs, yes, no);
+            },
+            else => _ = try c.w.brCond(try Expr.truth(c, n), yes, no, .none),
+        }
+        c.terminated = true;
+    }
+
+    fn statement(c: *Context, n: Node.Index) Error!void {
+        const node = n.get(c.tree);
+        if (c.terminated and node != .labeled_stmt) c.enter(try c.w.block(0, "unreachable.cont"));
+        if (c.options.debug_lines) try Debug.location(c, n);
+        switch (node) {
+            .compound_stmt => |block| for (block.body) |child| try c.statement(child),
+            .decl_stmt => |decl| for (decl.decls) |child| try c.statement(child),
+            .typedef, .empty_decl, .static_assert, .null_stmt, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
+            .variable => |v| {
+                if (v.storage_class == .static or v.storage_class == .@"extern") {
+                    return Globals.variable(c, n, v.storage_class == .static);
+                }
+                if (v.thread_local) return c.unsupported(n);
+                for (c.tree.attr_map.attrs(n)) |ref| switch (c.tree.attr_map.get(ref).args) {
+                    .alignment, .unused, .deprecated => {},
+                    else => |attr| return c.fail(n, "unsupported local variable attribute {s}", .{@tagName(attr)}),
+                };
+                const ptr = try c.localSlot(n, v.qt);
+                if (v.initializer) |init| {
+                    const val = try Expr.value(c, init);
+                    _ = try c.w.store(if (v.qt.base(c.tree.comp).qt.@"volatile") .@"volatile" else .normal, val, ptr, .fromByteUnits(v.qt.alignof(c.tree.comp)));
+                }
+            },
+            .return_stmt => |ret| {
+                switch (ret.operand) {
+                    .expr => |expr| {
+                        const val = try Expr.value(c, expr);
+                        if (ret.return_qt.base(c.tree.comp).type == .void) {
+                            _ = try c.w.retVoid();
+                        } else _ = try c.w.ret(val);
+                    },
+                    .implicit => |is_main| {
+                        const t = try c.ty(ret.return_qt, n);
+                        if (t == .void) {
+                            _ = try c.w.retVoid();
+                        } else _ = try c.w.ret(if (is_main) try c.b.zeroInitValue(t) else try c.b.undefValue(t));
+                    },
+                    .none => {
+                        if (ret.return_qt.base(c.tree.comp).type != .void) return c.fail(n, "missing C return value", .{});
+                        _ = try c.w.retVoid();
+                    },
+                }
+                c.terminated = true;
+            },
+            .if_stmt => |s| {
+                const yes = try c.w.block(0, "if.then");
+                const end = try c.w.block(0, "if.end");
+                const no = if (s.else_body != null) try c.w.block(0, "if.else") else end;
+                try c.condition(s.cond, yes, no);
+                c.enter(yes);
+                try c.statement(s.then_body);
+                try c.jump(end);
+                if (s.else_body) |other| {
+                    c.enter(no);
+                    try c.statement(other);
+                    try c.jump(end);
+                }
+                c.enter(end);
+            },
+            .labeled_stmt => |s| {
+                const dest = try c.label(s.label_tok);
+                try c.jump(dest);
+                c.enter(dest);
+                try c.statement(s.body);
+            },
+            .goto_stmt => |s| try c.jump(try c.label(s.label_tok)),
+            .switch_stmt => |s| try c.switchStatement(s),
+            .case_stmt => |s| {
+                const sw = c.current_switch orelse return c.unsupported(n);
+                if (s.end != null) return c.fail(n, "unsupported GNU case range", .{});
+                const dest = try c.w.block(0, "switch.case");
+                try sw.cases.append(c.tree.comp.gpa, .{
+                    .value = try Globals.initializer(c, s.start, sw.qt),
+                    .dest = dest,
+                });
+                try c.jump(dest);
+                c.enter(dest);
+                try c.statement(s.body);
+            },
+            .default_stmt => |s| {
+                const sw = c.current_switch orelse return c.unsupported(n);
+                const dest = try c.w.block(0, "switch.default");
+                sw.default = dest;
+                try c.jump(dest);
+                c.enter(dest);
+                try c.statement(s.body);
+            },
+            .while_stmt => |s| try c.loop(s.cond, null, s.body, false),
+            .do_while_stmt => |s| try c.loop(s.cond, null, s.body, true),
+            .for_stmt => |s| {
+                if (s.init) |init| try c.statement(init);
+                try c.loop(s.cond, s.incr, s.body, false);
+            },
+            .break_stmt => try c.jump(c.break_dest orelse return c.unsupported(n)),
+            .continue_stmt => try c.jump(c.continue_dest orelse return c.unsupported(n)),
+            else => _ = try Expr.value(c, n),
+        }
+    }
+
+    fn switchStatement(c: *Context, s: Node.SwitchStmt) Error!void {
+        const val = try Expr.value(c, s.cond);
+        const from = c.w.cursor.block;
+        const end = try c.w.block(0, "switch.end");
+        const saved_break = c.break_dest;
+        const saved_switch = c.current_switch;
+        var sw: Switch = .{ .qt = s.cond.qt(c.tree) };
+        defer sw.cases.deinit(c.tree.comp.gpa);
+        defer {
+            c.break_dest = saved_break;
+            c.current_switch = saved_switch;
+        }
+        c.current_switch = &sw;
+        c.break_dest = end;
+        // Code before the first case can only be entered through a C label.
+        // Discover the cases as we lower the body (nested switches own theirs).
+        c.enter(try c.w.block(0, "switch.preamble"));
+        try c.statement(s.body);
+        try c.jump(end);
+        c.w.cursor = .{ .block = from, .instruction = @intCast(from.ptrConst(c.w).instructions.items.len) };
+        if (c.options.debug_lines) try Debug.location(c, s.cond);
+        var inst = try c.w.@"switch"(val, sw.default orelse end, @intCast(sw.cases.items.len), .none);
+        for (sw.cases.items) |case| try inst.addCase(case.value, case.dest, c.w);
+        inst.finish(c.w);
+        c.enter(end);
+    }
+
+    fn loop(c: *Context, cond: ?Node.Index, incr: ?Node.Index, body: Node.Index, do_first: bool) Error!void {
+        const test_block = try c.w.block(0, "loop.cond");
+        const body_block = try c.w.block(0, "loop.body");
+        const end = try c.w.block(0, "loop.end");
+        const advance = if (incr != null) try c.w.block(0, "loop.incr") else test_block;
+        const saved_break = c.break_dest;
+        const saved_continue = c.continue_dest;
+        defer {
+            c.break_dest = saved_break;
+            c.continue_dest = saved_continue;
+        }
+        c.break_dest = end;
+        c.continue_dest = advance;
+        try c.jump(if (do_first) body_block else test_block);
+        c.enter(test_block);
+        if (cond) |expr| try c.condition(expr, body_block, end) else try c.jump(body_block);
+        c.enter(body_block);
+        try c.statement(body);
+        try c.jump(advance);
+        if (incr) |expr| {
+            c.enter(advance);
+            _ = try Expr.value(c, expr);
+            try c.jump(test_block);
+        }
+        c.enter(end);
+    }
+};

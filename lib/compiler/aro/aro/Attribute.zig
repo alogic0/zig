@@ -33,9 +33,7 @@ pub const Args = union(enum) {
         ref_index: u32,
         size_index: ?u32 = null,
     },
-    alias: struct {
-        alias: Value,
-    },
+    alias: []const u8,
     alignment: ?u32,
     alloc_align: struct {
         position: u32,

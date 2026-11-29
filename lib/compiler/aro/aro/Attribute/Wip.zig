@@ -462,6 +462,20 @@ pub fn applyDeclAttrsExtra(
                 .always_inline => try wip.applyAlwaysInline(),
                 .gnu_inline => try wip.applyGnuInline(),
                 .section => try wip.applySection(),
+                .alias => {
+                    if (!p.comp.code_gen_options.emit_llvm_aliases) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (p.func.qt != null) {
+                        try wip.err(.{ .fmt = "{at} requires a file-scope declaration", .kind = .@"error" }, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{ .function, .variable })) continue;
+                    if (try wip.argCount(1)) continue;
+                    const target = (try wip.arg([]const u8)) orelse continue;
+                    try wip.add(.{ .alias = target });
+                },
                 .weak => {
                     if (try wip.checkTarget(&.{ .function, .variable })) continue;
                     if (try wip.argCount(0)) continue;
@@ -577,6 +591,7 @@ fn inherit(wip: *Wip, p: *Parser, decl: Tree.Node.Index) !void {
             .alignment => {
                 try wip.addAlignmentToTypeMap(attr.args.alignment);
             },
+            .weak => if (!p.comp.code_gen_options.emit_llvm_aliases) continue,
             else => continue,
         }
 

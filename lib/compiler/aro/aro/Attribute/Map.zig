@@ -41,6 +41,7 @@ const Repr = struct {
         always_inline,
         gnu_inline,
         section,
+        alias,
         weak,
         selectany,
         internal_linkage,
@@ -166,8 +167,8 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             try map.extra.append(gpa, attribute.tok);
             try map.extra.append(gpa, @backingInt(cleanup.function));
         },
-        .section => |name| {
-            repr.tag = .section;
+        inline .section, .alias => |name, tag| {
+            repr.tag = @field(Repr.Tag, @tagName(tag));
             repr.data = @intCast(map.extra.items.len);
             try map.extra.append(gpa, attribute.tok);
             try map.putString(gpa, name);
@@ -265,10 +266,10 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
             res.tok = map.extra.items[repr.data];
             res.args = .{ .cleanup = .{ .function = @fromBackingInt(map.extra.items[repr.data + 1]) } };
         },
-        .section => {
+        inline .section, .alias => |tag| {
             res.tok = map.extra.items[repr.data];
             const name, _ = map.getString(repr.data + 1);
-            res.args = .{ .section = name };
+            res.args = @unionInit(Attribute.Args, @tagName(tag), name);
         },
     }
     return res;
