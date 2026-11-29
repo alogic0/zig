@@ -319,6 +319,8 @@ pub fn parseArgs(
     var emulate: ?LangOpts.Compiler = null;
     var m_args: std.ArrayList([]const u8) = .empty;
     defer m_args.deinit(gpa);
+    var sdk_defaults: std.ArrayList(struct { path: []const u8, builtin: bool }) = .empty;
+    defer sdk_defaults.deinit(gpa);
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (arg.len > 1 and arg[0] == '-') {
@@ -830,6 +832,10 @@ pub fn parseArgs(
                 d.nodefaultlibs = true;
             } else if (mem.eql(u8, arg, "-nolibc")) {
                 d.nolibc = true;
+            } else if (d.emit_ir != null and (mem.eql(u8, arg, "--zig-system-include") or mem.eql(u8, arg, "--zig-builtin-include"))) {
+                i += 1;
+                if (i == args.len) return d.fatal("missing include directory after {s}", .{arg});
+                try sdk_defaults.append(gpa, .{ .path = args[i], .builtin = mem.eql(u8, arg, "--zig-builtin-include") });
             } else if (mem.eql(u8, arg, "-nobuiltininc")) {
                 d.nobuiltininc = true;
             } else if (mem.eql(u8, arg, "-resource-dir")) {
@@ -909,6 +915,12 @@ pub fn parseArgs(
         }
     }
     {
+        // Driver-provided directories follow the user's ordered -isystem
+        // arguments. Their distinct origin lets -nostdinc suppress only defaults.
+        for (sdk_defaults.items) |dir| {
+            if (d.nostdinc or (if (dir.builtin) d.nobuiltininc else d.nostdlibinc)) continue;
+            try d.includes.append(gpa, .{ .kind = .system, .path = dir.path });
+        }
         d.comp.target = try d.parseTarget(d.raw_target_triple orelse "native", d.raw_cpu, m_args.items);
         if (d.raw_darwin_variant_target_triple) |darwin_triple| {
             d.comp.darwin_target_variant = try d.parseTarget(darwin_triple, null, &.{});

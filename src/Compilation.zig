@@ -5550,7 +5550,7 @@ fn compileAroObject(
     defer Io.Dir.cwd().deleteFile(comp.io, raw_path) catch {};
     var argv = std.array_list.Managed([]const u8).init(arena);
     const resource = try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" });
-    try argv.appendSlice(&.{ tools.frontend.path, "-x", "c", "-target", try target.zigTriple(arena), "-isystem", resource });
+    try argv.appendSlice(&.{ tools.frontend.path, "-x", "c", "-target", try target.zigTriple(arena), "--zig-builtin-include", resource });
     const cpu = try std.zig.serializeCpuAlloc(arena, target.cpu);
     try argv.append(try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
     try comp.addCommonCCArgs(arena, &argv, ext, dep_path, mod, .aro);
@@ -5581,7 +5581,7 @@ fn compileAroObject(
         // object_path is the driver's unique temporary product. updateCObject
         // publishes it only after assembly and both dependency reads succeed.
         errdefer Io.Dir.cwd().deleteFile(comp.io, object_path) catch {};
-        _ = try comp.runCObjectTool(arena, c_object, &.{ gas.path, "--64", "--noexecstack", "--MD", deps, "-o", object_path, output });
+        _ = try comp.runCObjectTool(arena, c_object, &.{ gas.path, "--64", "--noexecstack", "--fatal-warnings", "--MD", deps, "-o", object_path, output });
         try comp.recordGasIncludes(arena, man, c_object, deps, output);
     }
 }
@@ -5618,7 +5618,7 @@ fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c
     var pp = std.array_list.Managed([]const u8).init(arena);
     if (cpp) {
         const target = &source.owner.resolved_target.result;
-        try pp.appendSlice(&.{ tools.frontend.path, "-x", "assembler-with-cpp", "-target", try target.zigTriple(arena), "-isystem", try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" }) });
+        try pp.appendSlice(&.{ tools.frontend.path, "-x", "assembler-with-cpp", "-target", try target.zigTriple(arena), "--zig-builtin-include", try comp.dirs.zig_lib.join(arena, &.{ "compiler", "aro", "include" }) });
         try comp.addCommonCCArgs(arena, &pp, ext, deps, source.owner, .aro);
     }
     for ([_][]const []const u8{ comp.global_cc_argv, source.owner.cc_argv, source.extra_flags, source.cache_exempt_flags }) |list| {
@@ -6577,6 +6577,8 @@ fn addCommonCCArgs(
 ) !void {
     const target = &mod.resolved_target.result;
     const is_clang = c_frontend == .clang;
+    const direct_c = c_frontend == .aro and comp.config.c_tools != null;
+    const system_include = if (direct_c) "--zig-system-include" else "-isystem";
 
     if (target_util.supports_fpic(target)) {
         // PIE needs to go before PIC because Clang interprets `-fno-PIE` to imply `-fno-PIC`, which
@@ -6649,7 +6651,7 @@ fn addCommonCCArgs(
     if (ext != .assembly) {
         try argv.append(if (target.os.tag == .freestanding) "-ffreestanding" else "-fhosted");
 
-        try argv.append("-nostdinc");
+        if (!direct_c) try argv.append("-nostdinc");
 
         if (ext == .cpp or ext == .hpp) {
             try argv.append("-nostdinc++");
@@ -6757,25 +6759,25 @@ fn addCommonCCArgs(
             // According to Rich Felker libc headers are supposed to go before C language headers.
             // However as noted by @dimenus, appending libc headers before compiler headers breaks
             // intrinsics and other compiler specific items.
-            try argv.append("-isystem");
+            try argv.append(if (direct_c) "--zig-builtin-include" else "-isystem");
             try argv.append(try fs.path.join(arena, &.{ comp.dirs.zig_lib.path.?, "include" }));
 
             try argv.ensureUnusedCapacity(comp.libc_include_dir_list.len * 2);
             for (comp.libc_include_dir_list) |include_dir| {
-                try argv.append("-isystem");
+                try argv.append(system_include);
                 try argv.append(include_dir);
             }
 
             if (mod.resolved_target.is_native_os and mod.resolved_target.is_native_abi) {
                 try argv.ensureUnusedCapacity(comp.native_system_include_paths.len * 2);
                 for (comp.native_system_include_paths) |include_path| {
-                    argv.appendAssumeCapacity("-isystem");
+                    argv.appendAssumeCapacity(system_include);
                     argv.appendAssumeCapacity(include_path);
                 }
             }
 
             if (comp.config.link_libunwind) {
-                try argv.append("-isystem");
+                try argv.append(system_include);
                 try argv.append(try fs.path.join(arena, &[_][]const u8{
                     comp.dirs.zig_lib.path.?, "libunwind", "include",
                 }));

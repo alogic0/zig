@@ -2561,7 +2561,10 @@ fn buildOutputType(
                         .needed = false,
                         .weak = false,
                     } }),
-                    .nostdlibinc => create_module.want_native_include_dirs = false,
+                    .nostdlibinc => {
+                        create_module.want_native_include_dirs = false;
+                        try cc_argv.appendSlice(arena, it.other_args);
+                    },
                     .strip => mod_opts.strip = true,
                     .exec_model => {
                         create_module.opts.wasi_exec_model = parseWasiExecModel(it.only_arg);

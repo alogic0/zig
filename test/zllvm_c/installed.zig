@@ -71,6 +71,8 @@ pub fn main(init: std.process.Init) !void {
         return checkOptimized(c, args[2], args[3]);
     if (args.len == 7 and std.mem.eql(u8, args[5], "abi"))
         return checkSysVAbi(c, args[3], args[6]);
+    if (args.len == 7 and std.mem.eql(u8, args[5], "includes"))
+        return checkIncludeSearch(c);
     if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
@@ -243,6 +245,27 @@ fn checkOptimized(c: Case, month: []const u8, clang: []const u8) !void {
     const rounding = try c.cc("strict-rounding", &.{ "-O3", "-frounding-math", "round.c", "-o", "round.o" }, false);
     try c.contains(rounding.stderr, "floating-point environment");
     _ = try c.cc("unsupported-level", &.{ "-O4", "policy.c", "-o", "unsupported.o" }, false);
+}
+
+fn checkIncludeSearch(c: Case) !void {
+    const cwd = Io.Dir.cwd();
+    try cwd.createDir(c.io, "first", .default_dir);
+    try cwd.createDir(c.io, "second", .default_dir);
+    try c.write("first/stdio.h", "#define CHOSEN 1\n");
+    try c.write("second/stdio.h", "#define CHOSEN 2\n");
+    try c.write("uses.c", "#include <stdio.h>\n#if CHOSEN != EXPECTED\n#error wrong header\n#endif\nint check(void){return CHOSEN;}\n");
+    _ = try c.cc("user-system-first", &.{ "-isystem", "first", "-isystem", "second", "-DEXPECTED=1", "uses.c", "-o", "one.o" }, true);
+    _ = try c.cc("user-system-reversed", &.{ "-isystem", "second", "-isystem", "first", "-nostdinc", "-DEXPECTED=2", "uses.c", "-o", "two.o" }, true);
+    try c.write("uses.c", "#include <stdio.h>\nint check(void){return 0;}\n");
+    const absent = try c.cc("no-standard-headers", &.{ "-nostdinc", "uses.c", "-o", "missing.o" }, false);
+    try c.contains(absent.stderr, "stdio.h");
+    const no_libc = try c.cc("no-libc-headers", &.{ "-nostdlibinc", "uses.c", "-o", "missing.o" }, false);
+    try c.contains(no_libc.stderr, "stdio.h");
+    try c.write("uses.c", "#include <stddef.h>\nsize_t width(void){return sizeof(long);}\n");
+    _ = try c.cc("builtin-only", &.{ "-nostdlibinc", "uses.c", "-o", "builtin.o" }, true);
+    const no_builtin = try c.cc("no-builtin-or-libc", &.{ "-nostdlibinc", "-nobuiltininc", "uses.c", "-o", "missing.o" }, false);
+    try c.contains(no_builtin.stderr, "stddef.h");
+    if (cwd.access(c.io, "missing.o", .{})) |_| return error.PartialObjectPublished else |err| if (err != error.FileNotFound) return err;
 }
 
 fn checkSysVAbi(c: Case, clang: []const u8, mode: []const u8) !void {
