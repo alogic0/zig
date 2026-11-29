@@ -15,9 +15,9 @@ pub fn load(sub: *Compilation, key: Cache.HexDigest, arena: Allocator) !?Compila
     const io = sub.io;
     const lib = sub.dirs.zig_lib;
     const base = "prebuilt/compiler_rt/" ++ key ++ "/";
-    const index_path = base ++ "inputs";
-    const archive_path = base ++ "libcompiler_rt.a";
-    const raw = lib.handle.readFileAlloc(io, &index_path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+    const index_path: []const u8 = base ++ "inputs";
+    const archive_path: []const u8 = base ++ "libcompiler_rt.a";
+    const raw = lib.handle.readFileAlloc(io, index_path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => |e| return e,
     };
@@ -38,8 +38,8 @@ pub fn load(sub: *Compilation, key: Cache.HexDigest, arena: Allocator) !?Compila
     man.hash.addBytes(&key);
     man.hash.addBytes(raw);
     const driver_input: Cache.Path = .initCwd(driver);
-    const archive_input: Cache.Path = .{ .root_dir = lib, .sub_path = &archive_path };
-    _ = try man.addInputPath(.{ .root_dir = lib, .sub_path = &index_path }, .{});
+    const archive_input: Cache.Path = .{ .root_dir = lib, .sub_path = archive_path };
+    _ = try man.addInputPath(.{ .root_dir = lib, .sub_path = index_path }, .{});
     _ = try man.addInputPath(driver_input, .{ .metadata_only = true });
     _ = try man.addInputPath(archive_input, .{});
     var sources: std.ArrayList(Source) = .empty;
@@ -79,7 +79,7 @@ pub fn load(sub: *Compilation, key: Cache.HexDigest, arena: Allocator) !?Compila
         _ = man.hitDigest();
     }
 
-    const path = try sub.gpa.dupe(u8, &archive_path);
+    const path = try sub.gpa.dupe(u8, archive_path);
     errdefer sub.gpa.free(path);
     if (sub.parent_whole_cache) |parent| {
         try parent.mutex.lock(io);
