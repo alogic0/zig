@@ -61,7 +61,8 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     if (asm_node.quals.@"inline") return c.fail(n, "unsupported asm inline qualifier", .{});
     const template = std.mem.trim(u8, try literal(c, asm_node.asm_str), " \t\r\n");
     const is_syscall = std.mem.eql(u8, template, "syscall");
-    if (!is_syscall and template.len != 0 and !std.mem.eql(u8, template, "pause"))
+    const is_hlt = std.mem.eql(u8, template, "hlt");
+    if (!is_syscall and template.len != 0 and !std.mem.eql(u8, template, "pause") and !is_hlt)
         return c.fail(n, "unsupported x86_64 GNU asm template '{s}'", .{template});
 
     var memory = false;
@@ -83,7 +84,7 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     const default_clobbers = "~{dirflag},~{fpsr},~{flags}";
     if (!is_syscall) {
         if (asm_node.outputs.len != 0 or asm_node.inputs.len != 0)
-            return c.fail(n, "GNU asm barrier or pause with operands is unsupported", .{});
+            return c.fail(n, "GNU asm {s} with operands is unsupported", .{if (is_hlt) "hlt" else "barrier or pause"});
         const constraints = if (memory) "~{memory}," ++ default_clobbers else default_clobbers;
         const ty = try c.b.fnType(.void, &.{}, .normal);
         _ = try c.w.callAsm(.none, ty, .{ .sideeffect = true }, try c.b.string(template), try c.b.string(constraints), &.{}, "");
