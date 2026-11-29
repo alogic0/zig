@@ -6,7 +6,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var stderr_buf: [4096]u8 = undefined;
-    var stderr = std.Io.File.stderr().writer(init.io, &stderr_buf);
+    var stderr = std.Io.File.stderr().writerStreaming(init.io, &stderr_buf);
     var diagnostics: aro.Diagnostics = .{ .output = .{ .to_writer = .{
         .mode = .no_color,
         .writer = &stderr.interface,
