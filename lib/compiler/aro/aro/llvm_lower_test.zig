@@ -39,6 +39,21 @@ fn emitWithOptions(source: []const u8, diagnostics: *std.Io.Writer, output: *std
     try builder.print(output);
 }
 
+test "C function join after two returns has no fabricated return value" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\double choose(int first, double x, double y) { if (first) return x; else return y; }
+        \\int main(void) {}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ir.written(), "ret double"));
+    try std.testing.expect(std.mem.find(u8, ir.written(), "unreachable") != null);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "ret i32 0") != null);
+}
+
 test "strong C stack protection marks required definitions and preserves the C ABI" {
     const source =
         \\extern void escape(void *);

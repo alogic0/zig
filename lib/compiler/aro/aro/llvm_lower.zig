@@ -282,7 +282,12 @@ const Context = struct {
         try Abi.parameters(c, signature, n);
         try c.statement(body);
         if (!c.terminated) {
-            if (idx.typeOf(c.b).functionReturn(c.b) == .void) {
+            // Both branches of a final if/else may already have returned.
+            // All targets, including backward gotos, are known at this point.
+            const last = wip.cursor.block;
+            if (last != .entry and last.ptr(&wip).branches == 0) {
+                _ = try wip.@"unreachable"();
+            } else if (idx.typeOf(c.b).functionReturn(c.b) == .void) {
                 _ = try wip.retVoid();
             } else {
                 _ = try wip.ret(try c.b.undefValue(idx.typeOf(c.b).functionReturn(c.b)));
