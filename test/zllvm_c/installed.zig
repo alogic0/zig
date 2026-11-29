@@ -128,6 +128,8 @@ pub fn main(init: std.process.Init) !void {
     try c.write("guard.c", "extern void escape(int *); void guard(int i){escape(&i);}\n");
     const address = try c.cc("guard-address", &.{ "guard.c", "-o", "guard.o" }, false);
     try c.contains(address.stderr, "strong stack protection");
+    try c.write("guard.c", "extern int global; int *g(void){return &global;} int *sub(int *p,int i){ return &p[i]; }\n");
+    _ = try c.cc("guard-pointer-value", &.{ "guard.c", "-o", "guard.o" }, true);
     try checkCache(c, args[3]);
     std.debug.print("Installed stripped C object route passed\n", .{});
 }

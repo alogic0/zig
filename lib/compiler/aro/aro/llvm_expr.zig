@@ -5,6 +5,18 @@ const std = @import("std");
 const B = std.zig.llvm.Builder;
 const Tree = @import("Tree.zig");
 const N = Tree.Node.Index;
+
+fn needsAddressCanary(c: anytype, n: N) Error!bool {
+    return switch (n.get(c.tree)) {
+        .decl_ref_expr => |ref| (try c.lookup(ref.decl)).unwrap() == .instruction,
+        .paren_expr => |un| needsAddressCanary(c, un.operand),
+        .member_access_expr => |field| needsAddressCanary(c, field.base),
+        // These consume the pointer value, not the address of its stack slot.
+        // Local arrays have already been checked when allocating their storage.
+        .deref_expr, .member_access_ptr_expr, .array_access_expr, .string_literal_expr => false,
+        else => true,
+    };
+}
 const Error = @import("Compilation.zig").Error;
 const QualType = @import("TypeStore.zig").QualType;
 const Interner = @import("../backend.zig").Interner;
@@ -337,8 +349,8 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         },
         .addr_of_expr => |un| {
             const ptr = try addressMode(c, un.operand, true);
-            if (c.options.stack_protector_strong and ptr.unwrap() == .instruction)
-                return c.fail(n, "strong stack protection for a computed or automatic object address is unsupported", .{});
+            if (c.options.stack_protector_strong and try needsAddressCanary(c, un.operand))
+                return c.fail(n, "strong stack protection for an address-taken automatic object is unsupported", .{});
             return ptr;
         },
         .cast => |cast| {

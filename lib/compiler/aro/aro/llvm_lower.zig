@@ -196,7 +196,7 @@ const Context = struct {
     }
 
     fn localSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
-        if (c.options.stack_protector_strong and qt.is(c.tree.comp, .array))
+        if (c.options.stack_protector_strong and c.containsArray(qt))
             return c.fail(n, "strong stack protection for automatic arrays is unsupported", .{});
         // Hoist the storage to entry so a goto can bypass its initialization
         // without also bypassing the address definition.
@@ -208,6 +208,17 @@ const Context = struct {
         if (saved.block == .entry) c.w.cursor.instruction += 1;
         try c.bind(n, ptr);
         return ptr;
+    }
+
+    fn containsArray(c: *Context, qt: QualType) bool {
+        switch (qt.base(c.tree.comp).type) {
+            .array => return true,
+            .@"struct", .@"union" => |record| for (record.fields) |field| {
+                if (c.containsArray(field.qt)) return true;
+            },
+            else => {},
+        }
+        return false;
     }
 
     pub fn enter(c: *Context, block: Block) void {
