@@ -645,3 +645,18 @@ test "omitted fixed C arrays initialize only their own storage and preserve vola
     try std.testing.expect(std.mem.find(u8, out, "store [0 x") == null);
     try std.testing.expect(std.mem.find(u8, out, "store [4 x") == null);
 }
+
+test "C x87 arithmetic preserves dynamic rounding through the typed function boundary" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(
+        \\long double step(long double a,long double b,long double c) { return a*b+c; }
+    , &diagnostics.writer, &ir.writer, .{ .strict_fp = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "define x86_fp80 @step(x86_fp80", "@llvm.experimental.constrained.fmul.f80", "@llvm.experimental.constrained.fadd.f80", "metadata !\"round.dynamic\"", "metadata !\"fpexcept.ignore\"" }) |needle|
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}

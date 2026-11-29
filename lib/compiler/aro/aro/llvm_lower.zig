@@ -197,7 +197,7 @@ const Context = struct {
 
     pub fn ty(c: *Context, qt: QualType, n: Node.Index) Error!Builder.Type {
         if (c.options.strict_fp) if (qt.get(c.tree.comp, .float)) |f| switch (f.bits(c.tree.comp)) {
-            32, 64 => {},
+            32, 64, 80 => {},
             else => return c.fail(n, "unsupported floating-point width in the requested rounding environment", .{}),
         };
         return switch (qt.base(c.tree.comp).type) {

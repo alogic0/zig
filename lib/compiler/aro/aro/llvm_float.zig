@@ -41,7 +41,8 @@ fn intrinsic(c: anytype, n: N, operation: []const u8, overload: []const u8, ret:
 pub fn binary(c: anytype, n: N, tag: B.Function.Instruction.Tag, lhs: B.Value, rhs: B.Value) Error!B.Value {
     if (!c.options.strict_fp) return c.w.bin(tag, lhs, rhs, "");
     const ty = lhs.typeOfWip(c.w);
-    return intrinsic(c, n, @tagName(tag), try suffix(c, n, ty), ty, &.{
+    const overload = if (ty == .x86_fp80) "f80" else try suffix(c, n, ty);
+    return intrinsic(c, n, @tagName(tag), overload, ty, &.{
         lhs, rhs, try metadata(c.b, "round.dynamic"), try metadata(c.b, "fpexcept.ignore"),
     });
 }
