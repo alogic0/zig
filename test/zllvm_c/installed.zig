@@ -65,6 +65,8 @@ pub fn main(init: std.process.Init) !void {
     try c.env.put("PATH", "/no-host-compiler-on-path");
     if (args.len == 7 and std.mem.eql(u8, args[5], "defaults"))
         return checkDefaults(c, args[2], args[3], args[6]);
+    if (args.len == 7 and std.mem.eql(u8, args[5], "gnu"))
+        return checkGnuLink(c);
     if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
@@ -198,6 +200,31 @@ fn checkDefaults(c: Case, month: []const u8, clang: []const u8, reference: []con
         try c.contains(invalid.stderr, "__month_to_secs.c:7:");
         try c.contains(invalid.stderr, "runtime error: index 12 out of bounds");
     }
+}
+
+fn checkGnuLink(c: Case) !void {
+    try c.write("hello.c", "#include <stdio.h>\nint main(void){return puts(\"hello\") < 0;}\n");
+    _ = try c.tracedCC("gnu-hello", &.{}, &.{ "hello.c", "-o", "hello" }, true);
+    const hello = try c.run("gnu-hello-exec", &.{"./hello"}, true);
+    if (!std.mem.eql(u8, hello.stdout, "hello\n") or hello.stderr.len != 0) return error.WrongProgramOutput;
+    try c.write("message.c", "const char *message(void){return \"from another C unit\";}\n");
+    try c.write("two.c", "#include <stdio.h>\nextern const char *message(void); int main(void){return puts(message()) < 0;}\n");
+    _ = try c.tracedCC("gnu-two", &.{}, &.{ "two.c", "message.c", "-o", "two" }, true);
+    const two = try c.run("gnu-two-exec", &.{"./two"}, true);
+    if (!std.mem.eql(u8, two.stdout, "from another C unit\n") or two.stderr.len != 0) return error.WrongProgramOutput;
+    const info = try c.run("gnu-elf", &.{ "/usr/bin/readelf", "-lWd", "hello" }, true);
+    for ([_][]const u8{ "Requesting program interpreter:", "libc.so.6", "GNU_STACK" }) |s| try c.contains(info.stdout, s);
+    for ([_][]const u8{ "gnu-hello.execve", "gnu-two.execve" }) |name| {
+        const trace = try c.evidence.readFileAlloc(c.io, name, c.arena, .limited(256 * 1024));
+        try c.contains(trace, "/aro-llvm\"");
+        try c.contains(trace, "/z_llvm\"");
+        for ([_][]const u8{ "/cc\"", "/clang\"", "/clang-22\"", "/gcc\"", "/ld\"", "/ld.lld\"" }) |tool|
+            if (std.mem.find(u8, trace, tool) != null) return error.UnexpectedHostToolOnSDKRoute;
+    }
+    try Io.Dir.cwd().createDir(c.io, "empty-sysroot", .default_dir);
+    const failed = try c.tracedCC("gnu-missing-libc", &.{}, &.{ "--sysroot=empty-sysroot", "hello.c", "-o", "missing" }, false);
+    try c.contains(failed.stderr, "libc");
+    if (Io.Dir.cwd().access(c.io, "missing", .{})) |_| return error.OutputFromMissingSysroot else |e| if (e != error.FileNotFound) return e;
 }
 
 fn checkAssembly(c: Case, clang: []const u8, libc: []const u8, list_path: []const u8) !void {
