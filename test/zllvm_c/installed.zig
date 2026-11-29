@@ -192,12 +192,13 @@ fn checkDefaults(c: Case, month: []const u8, clang: []const u8, reference: []con
         const info = try c.run(try c.arena.print("{s}-debug", .{obj}), &.{ "/usr/bin/readelf", "--debug-dump=info", obj }, true);
         try c.contains(info.stdout, "DW_TAG_subprogram");
         try c.contains(info.stdout, "__month_to_secs");
-        const lines = try c.run(try c.arena.print("{s}-lines", .{obj}), &.{ "/usr/bin/readelf", "--debug-dump=decodedline", obj }, true);
+        const lines = try c.run(try c.arena.print("{s}-lines", .{obj}), &.{ "/usr/bin/readelf", "--wide", "--debug-dump=decodedline", obj }, true);
         var covered: [3]bool = @splat(false);
         var rows = std.mem.tokenizeScalar(u8, lines.stdout, '\n');
         while (rows.next()) |row| {
-            var cols = std.mem.tokenizeAny(u8, row, " \t");
-            if (!std.mem.eql(u8, cols.next() orelse continue, "__month_to_secs.c")) continue;
+            const name = "__month_to_secs.c";
+            const pos = std.mem.find(u8, row, name) orelse continue;
+            var cols = std.mem.tokenizeAny(u8, row[pos + name.len ..], " \t");
             const line = std.fmt.parseInt(usize, cols.next() orelse continue, 10) catch continue;
             if (line >= 7 and line <= 9) covered[line - 7] = true;
         }

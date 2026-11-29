@@ -42,6 +42,11 @@ const Repr = struct {
         gnu_inline,
         section,
         alias,
+        asm_label,
+        format,
+        nothrow,
+        leaf,
+        malloc,
         weak,
         selectany,
         internal_linkage,
@@ -75,6 +80,9 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
     };
     switch (attribute.args) {
         inline .@"packed",
+        .leaf,
+        .nothrow,
+        .malloc,
         .hot,
         .cold,
         .@"const",
@@ -167,6 +175,16 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             try map.extra.append(gpa, attribute.tok);
             try map.extra.append(gpa, @backingInt(cleanup.function));
         },
+        .asm_label => |label| {
+            repr.tag = .asm_label;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, @backingInt(label.name.opt_ref) });
+        },
+        .format => |format| {
+            repr.tag = .format;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, @backingInt(format.archetype), format.string_index, format.first_to_check });
+        },
         inline .section, .alias => |name, tag| {
             repr.tag = @field(Repr.Tag, @tagName(tag));
             repr.data = @intCast(map.extra.items.len);
@@ -191,6 +209,9 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
     };
     switch (repr.tag) {
         inline .@"packed",
+        .leaf,
+        .nothrow,
+        .malloc,
         .hot,
         .cold,
         .@"const",
@@ -265,6 +286,15 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .cleanup => {
             res.tok = map.extra.items[repr.data];
             res.args = .{ .cleanup = .{ .function = @fromBackingInt(map.extra.items[repr.data + 1]) } };
+        },
+        .asm_label => {
+            res.tok = map.extra.items[repr.data];
+            res.args = .{ .asm_label = .{ .name = .{ .opt_ref = @fromBackingInt(map.extra.items[repr.data + 1]) } } };
+        },
+        .format => {
+            const values = map.extra.items[repr.data..][0..4];
+            res.tok = values[0];
+            res.args = .{ .format = .{ .archetype = @fromBackingInt(values[1]), .string_index = values[2], .first_to_check = values[3] } };
         },
         inline .section, .alias => |tag| {
             res.tok = map.extra.items[repr.data];
