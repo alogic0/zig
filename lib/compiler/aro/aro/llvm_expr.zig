@@ -495,8 +495,19 @@ pub fn value(c: anytype, n: N) Error!B.Value {
                     return c.b.nullValue(try c.ty(cast.qt, n));
                 },
                 .int_cast, .bool_to_int => return intCast(c, try value(c, operand), try c.ty(cast.qt, n), signedness(source, c.tree.comp)),
-                .bool_to_pointer, .int_to_pointer => return c.w.cast(.inttoptr, try value(c, operand), try c.ty(cast.qt, n), ""),
-                .pointer_to_int => return c.w.cast(.ptrtoint, try value(c, operand), try c.ty(cast.qt, n), ""),
+                .bool_to_pointer, .int_to_pointer => {
+                    const word = try c.b.intType(c.tree.comp.target.ptrBitWidth());
+                    // On SysV x86-64 a negative C int converts to a
+                    // sign-extended address. LLVM inttoptr by itself would
+                    // zero-extend a narrow operand.
+                    const bits = try intCast(c, try value(c, operand), word, signedness(source, c.tree.comp));
+                    return c.w.cast(.inttoptr, bits, try c.ty(cast.qt, n), "");
+                },
+                .pointer_to_int => {
+                    const word = try c.b.intType(c.tree.comp.target.ptrBitWidth());
+                    const bits = try c.w.cast(.ptrtoint, try value(c, operand), word, "");
+                    return intCast(c, bits, try c.ty(cast.qt, n), .unsigned);
+                },
                 .bitcast => {
                     const v = try value(c, operand);
                     const ty = try c.ty(cast.qt, n);
