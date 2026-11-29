@@ -625,3 +625,23 @@ test "C GNU asm reads the x86-64 thread pointer into a word register" {
         try std.testing.expectEqualStrings("", ir.written());
     }
 }
+
+test "omitted fixed C arrays initialize only their own storage and preserve volatile element widths" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\struct Pair { int x; volatile short flags; };
+        \\struct Record { int prefix; int plain[2][3]; volatile int lanes[4]; struct Pair pairs[3]; int empty[0]; int tail; };
+        \\extern void inspect(struct Record *);
+        \\void make(int x) { struct Record r = { .prefix = x, .tail = 71 }; inspect(&r); }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    const out = ir.written();
+    try std.testing.expect(std.mem.find(u8, out, "i64 24, i1 false") != null);
+    try std.testing.expect(std.mem.find(u8, out, "store volatile i32 0") != null);
+    try std.testing.expect(std.mem.find(u8, out, "store volatile i16 0") != null);
+    try std.testing.expect(std.mem.find(u8, out, "store [0 x") == null);
+    try std.testing.expect(std.mem.find(u8, out, "store [4 x") == null);
+}

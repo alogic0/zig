@@ -483,14 +483,58 @@ const Context = struct {
         return result;
     }
 
+    fn containsVolatile(c: *Context, qt: QualType) bool {
+        const base = qt.base(c.tree.comp);
+        if (qt.@"volatile" or base.qt.@"volatile") return true;
+        switch (base.type) {
+            .array => |a| return c.containsVolatile(a.elem),
+            .@"struct", .@"union" => |r| for (r.fields) |field| {
+                if (c.containsVolatile(field.qt)) return true;
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    fn zeroElements(c: *Context, slot: Builder.Value, elem: QualType, count: u64, n: Node.Index, access: Builder.MemoryAccessKind) Error!void {
+        const comp = c.tree.comp;
+        const bytes = count * elem.sizeof(comp);
+        if (bytes == 0) return;
+        const elem_ty = try c.ty(elem, n);
+        const elem_qt = subobjectType(elem, access);
+        if (count == 1 and !elem_ty.isAggregate(c.b)) return c.initialize(slot, elem_qt, n);
+        if (access == .normal and !c.containsVolatile(elem)) {
+            _ = try c.w.callMemSet(slot, .fromByteUnits(elem.alignof(comp)), try c.b.intValue(.i8, 0), try c.b.intValue(.i64, bytes), .normal, false);
+            return;
+        }
+        // A volatile subobject must be initialized at its C access width.
+        // Keep emitted IR bounded even for large or nested volatile arrays.
+        if (count == 1) return c.initialize(slot, elem_qt, n);
+        const start = c.w.cursor.block;
+        const body = try c.w.block(2, "array.init");
+        const end = try c.w.block(0, "array.end");
+        _ = try c.w.br(body);
+        c.enter(body);
+        const i = try c.w.phi(.i64, "");
+        const ptr = try c.w.gep(.normal, elem_ty, slot, &.{i.toValue()}, "");
+        try c.initialize(ptr, elem_qt, n);
+        const next = try c.w.bin(.add, i.toValue(), try c.b.intValue(.i64, 1), "");
+        const more = try c.w.icmp(.ne, next, try c.b.intValue(.i64, count), "");
+        const back = c.w.cursor.block;
+        _ = try c.w.brCond(more, body, end, .none);
+        i.finish(&.{ try c.b.intValue(.i64, 0), next }, &.{ start, back }, c.w);
+        c.enter(end);
+    }
+
     pub fn initialize(c: *Context, slot: Builder.Value, qt: QualType, n: Node.Index) Error!void {
         const comp = c.tree.comp;
         const node = n.get(c.tree);
+        const implicit = node == .default_init_expr or node == .array_filler_expr;
         const access: Builder.MemoryAccessKind = if (qt.@"volatile" or qt.base(comp).qt.@"volatile") .@"volatile" else .normal;
         const alignment = Builder.Alignment.fromByteUnits(qt.alignof(comp));
         if (qt.get(comp, .complex)) |elem| {
             const complex = @import("llvm_complex.zig");
-            if (node == .default_init_expr) {
+            if (implicit) {
                 const zero = try c.b.zeroInitValue(try c.ty(elem, n));
                 try complex.write(c, n, qt, slot, .{ .real = zero, .imag = zero }, access);
             } else {
@@ -500,26 +544,37 @@ const Context = struct {
             return;
         }
         if (qt.getRecord(comp)) |r| {
-            if (qt.is(comp, .@"union") and (node == .union_init_expr or node == .default_init_expr)) {
+            if (qt.is(comp, .@"union") and (node == .union_init_expr or implicit)) {
                 var initialized: u64 = 0;
-                if (node == .union_init_expr) {
-                    const init = node.union_init_expr;
-                    if (init.initializer) |child| {
-                        const field = r.fields[init.field_index];
-                        if (try Bits.location(c, qt, init.field_index, n)) |loc| {
-                            initialized = try Bits.initializeUnion(c, loc, child, slot, access);
-                        } else {
-                            try c.initialize(slot, subobjectType(field.qt, access), child);
-                            initialized = field.qt.sizeof(comp);
-                        }
+                const active = blk: {
+                    if (node == .union_init_expr) break :blk if (node.union_init_expr.initializer != null) @as(?usize, node.union_init_expr.field_index) else null;
+                    // Implicit union initialization selects the first named
+                    // member, including its observable volatile accesses.
+                    if (c.containsVolatile(qt)) for (r.fields, 0..) |field, i| {
+                        if (field.bit_width == .null or field.name_tok != 0) break :blk i;
+                    };
+                    break :blk null;
+                };
+                if (active) |i| {
+                    const child = if (node == .union_init_expr) node.union_init_expr.initializer.? else n;
+                    const field = r.fields[i];
+                    if (try Bits.location(c, qt, i, n)) |loc| {
+                        initialized = try Bits.initializeUnion(c, loc, child, slot, access);
+                    } else {
+                        try c.initialize(slot, subobjectType(field.qt, access), child);
+                        initialized = field.qt.sizeof(comp);
                     }
                 }
                 const size = qt.sizeof(comp);
                 if (initialized < size) {
                     const tail = if (initialized == 0) slot else try c.w.gep(.normal, .i8, slot, &.{try c.b.intValue(.i64, initialized)}, "");
-                    _ = try c.w.callMemSet(tail, if (initialized == 0) alignment else .fromByteUnits(1), try c.b.intValue(.i8, 0), try c.b.intValue(.i64, size - initialized), access, false);
+                    if (implicit and access == .@"volatile") {
+                        try c.zeroElements(tail, .uchar, size - initialized, n, access);
+                    } else {
+                        _ = try c.w.callMemSet(tail, if (initialized == 0) alignment else .fromByteUnits(1), try c.b.intValue(.i8, 0), try c.b.intValue(.i64, size - initialized), access, false);
+                    }
                 }
-            } else if (node == .struct_init_expr or node == .default_init_expr) {
+            } else if (node == .struct_init_expr or implicit) {
                 const items = if (node == .struct_init_expr) node.struct_init_expr.items else null;
                 if (items) |list| if (r.fields.len != list.len) return c.fail(n, "invalid C struct initializer", .{});
                 var i: usize = 0;
@@ -531,13 +586,17 @@ const Context = struct {
                     }
                     const item = if (items) |list| list[i] else n;
                     if (Bits.flexible(c, field.qt)) {
-                        if (item.get(c.tree) != .default_init_expr) return c.fail(item, "unsupported initialized flexible array member", .{});
+                        if (items != null and item.get(c.tree) != .default_init_expr) return c.fail(item, "unsupported initialized flexible array member", .{});
                     } else try c.initialize(try Abi.memberAt(c, slot, field), subobjectType(field.qt, access), item);
                     i += 1;
                 }
             } else try Abi.copy(c, n, qt, slot, try Expr.value(c, n));
             return;
         }
+        if (implicit) if (qt.get(comp, .array)) |array| {
+            const count = qt.arrayLen(comp) orelse return c.fail(n, "implicit initialization requires a fixed-size C array", .{});
+            return c.zeroElements(slot, array.elem, count, n, access);
+        };
         if (node == .array_init_expr) {
             const array = qt.get(comp, .array) orelse return c.unsupported(n);
             const elem_ty = try c.ty(array.elem, n);
@@ -550,14 +609,7 @@ const Context = struct {
                 if (len == 0) continue;
                 const ptr = try c.w.gep(.normal, elem_ty, slot, &.{try c.b.intValue(.i64, index)}, "");
                 if (child == .array_filler_expr) {
-                    const elem_access = if (array.elem.base(comp).qt.@"volatile") .@"volatile" else access;
-                    const elem_align = Builder.Alignment.fromByteUnits(array.elem.alignof(comp));
-                    if (len == 1 and !elem_ty.isAggregate(c.b)) {
-                        _ = try c.w.store(elem_access, try c.b.zeroInitValue(elem_ty), ptr, elem_align);
-                    } else {
-                        const size = try c.b.intValue(.i64, len * array.elem.sizeof(comp));
-                        _ = try c.w.callMemSet(ptr, elem_align, try c.b.intValue(.i8, 0), size, elem_access, false);
-                    }
+                    try c.zeroElements(ptr, array.elem, len, item, access);
                 } else try c.initialize(ptr, subobjectType(array.elem, access), item);
                 index += len;
             }
@@ -574,8 +626,8 @@ const Context = struct {
             _ = try c.w.callMemCpy(slot, alignment, obj.toValue(c.b), .fromByteUnits(1), try c.b.intValue(.i64, qt.sizeof(comp)), access, false);
             return;
         }
-        const val = if (node == .default_init_expr)
-            (try Globals.initializer(c, n, qt)).toValue()
+        const val = if (implicit)
+            try c.b.zeroInitValue(try c.ty(qt, n))
         else
             try Expr.value(c, n);
         const stored = if (qt.is(comp, .bool)) try c.w.cast(.zext, val, .i8, "") else val;

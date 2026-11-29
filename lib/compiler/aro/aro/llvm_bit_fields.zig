@@ -252,7 +252,7 @@ pub fn store(c: anytype, loc: Location, n: N, ptr: B.Value, value: B.Value, acce
 }
 
 pub fn initializeUnion(c: anytype, loc: Location, item: N, slot: B.Value, access: B.MemoryAccessKind) Error!u64 {
-    const raw = if (item.get(c.tree) == .default_init_expr)
+    const raw = if (item.get(c.tree) == .default_init_expr or item.get(c.tree) == .array_filler_expr)
         try c.b.intValue(try c.b.intType(loc.bits), 0)
     else
         try position(c, loc, try Expr.value(c, item));
