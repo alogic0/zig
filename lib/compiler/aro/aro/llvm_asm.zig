@@ -7,7 +7,7 @@ const Expr = @import("llvm_expr.zig");
 const Error = @import("Compilation.zig").Error;
 const N = Tree.Node.Index;
 
-fn literal(c: anytype, n: N) Error![]const u8 {
+pub fn literal(c: anytype, n: N) Error![]const u8 {
     if (n.get(c.tree) != .string_literal_expr) return c.fail(n, "expected a narrow C string in GNU asm", .{});
     const v = c.tree.value_map.get(n) orelse return c.fail(n, "missing GNU asm string", .{});
     const bytes = v.toBytes(c.tree.comp);
@@ -60,6 +60,8 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
         return c.fail(n, "unsupported asm goto", .{});
     if (asm_node.quals.@"inline") return c.fail(n, "unsupported asm inline qualifier", .{});
     const template = std.mem.trim(u8, try literal(c, asm_node.asm_str), " \t\r\n");
+    const atomic = @import("llvm_atomic_asm.zig");
+    if (atomic.parse(template)) |op| return atomic.lower(c, n, asm_node, op);
     const is_syscall = std.mem.eql(u8, template, "syscall");
     const is_hlt = std.mem.eql(u8, template, "hlt");
     if (!is_syscall and template.len != 0 and !std.mem.eql(u8, template, "pause") and !is_hlt)

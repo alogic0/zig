@@ -550,3 +550,38 @@ test "C SysV bit-field volatile neighbors and flexible array layout" {
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
     }
 }
+test "GNU atomic assembly keeps the full memory clobber and original register result" {
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\int exchange(int *p, int value) {
+        \\    __asm__ volatile("xchg %0, %1" : "=r"(value), "=m"(*p) : "0"(value) : "memory");
+        \\    return value;
+        \\}
+        \\int compare(int *p, int old, int desired) {
+        \\    __asm__ volatile("lock ; cmpxchg %3, %1" : "=a"(old), "=m"(*p) : "a"(old), "r"(desired) : "memory");
+        \\    return old;
+        \\}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, ir.written(), "~{memory}"));
+    for ([_][]const u8{ "atomicrmw volatile xchg", "cmpxchg volatile ptr", "extractvalue { i32, i1 }", "seq_cst seq_cst" }) |needle|
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}
+
+test "GNU atomic assembly refuses mismatched constraints before publishing IR" {
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try std.testing.expectError(error.FatalError, emit(
+        \\int exchange(int *p, int value) {
+        \\    __asm__ volatile("xchg %0, %1" : "=r"(value), "=m"(*p) : "r"(value) : "memory");
+        \\    return value;
+        \\}
+    , &diagnostics.writer, &ir.writer));
+    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "expected 0") != null);
+    try std.testing.expectEqual(@as(usize, 0), ir.written().len);
+}
