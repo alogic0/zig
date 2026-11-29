@@ -25,6 +25,7 @@ const Abi = @import("llvm_abi.zig");
 const Complex = @import("llvm_complex.zig");
 const Bits = @import("llvm_bit_fields.zig");
 const Sanitize = @import("llvm_sanitize.zig");
+const Vla = @import("llvm_vla.zig");
 const Debug = @import("llvm_debug.zig");
 
 fn signedness(qt: QualType, comp: *const @import("Compilation.zig")) std.builtin.Signedness {
@@ -169,7 +170,7 @@ fn checkAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, access: B.MemoryAcc
     }
 }
 
-fn intCast(c: anytype, val: B.Value, dest: B.Type, sign: std.builtin.Signedness) Error!B.Value {
+pub fn intCast(c: anytype, val: B.Value, dest: B.Type, sign: std.builtin.Signedness) Error!B.Value {
     const src = val.typeOfWip(c.w);
     if (src == dest) return val;
     // A C narrowing conversion can discard significant bits. LLVM's
@@ -185,14 +186,16 @@ fn ptrOffset(c: anytype, n: N, ptr: B.Value, elem: QualType, index: B.Value, idx
     const idx = try intCast(c, index, try c.b.intType(c.tree.comp.target.ptrBitWidth()), signedness(idx_qt, c.tree.comp));
     // GNU permits arithmetic on void and function pointers with byte stride.
     const byte_stride = elem.is(c.tree.comp, .void) or elem.is(c.tree.comp, .func);
-    const elem_ty: B.Type = if (byte_stride) .i8 else try c.ty(elem, n);
+    const dynamic_stride = Vla.dynamicArray(elem, c.tree.comp);
+    const elem_ty: B.Type = if (byte_stride or dynamic_stride) .i8 else try c.ty(elem, n);
+    const stride = if (dynamic_stride) try Vla.size(c, elem, n) else .none;
     if (c.options.sanitize_undefined) {
         if (idx_qt.bitSizeof(c.tree.comp) > c.tree.comp.target.ptrBitWidth())
             return c.fail(n, "unsupported sanitized wide pointer index", .{});
-        try Sanitize.pointerOffset(c, n, ptr, idx, if (byte_stride) 1 else elem.sizeof(c.tree.comp), subtract, signedness(idx_qt, c.tree.comp));
+        try Sanitize.pointerOffset(c, n, ptr, idx, if (dynamic_stride) stride else try c.b.intValue(idx.typeOfWip(c.w), if (byte_stride) 1 else elem.sizeof(c.tree.comp)), subtract, signedness(idx_qt, c.tree.comp));
     }
     const offset = if (subtract) try c.w.neg(idx, "") else idx;
-    return c.w.gep(.normal, elem_ty, ptr, &.{offset}, "");
+    return c.w.gep(.normal, elem_ty, ptr, &.{if (dynamic_stride) try c.w.bin(.mul, offset, stride, "") else offset}, "");
 }
 
 pub fn truth(c: anytype, n: N) Error!B.Value {
@@ -248,11 +251,12 @@ fn constantCondition(tree: *const Tree, n: N) bool {
 }
 
 fn conditional(c: anytype, n: N, cond: N, yes_expr: ?N, no_expr: ?N) Error!B.Value {
+    const expr_qt = n.qt(c.tree);
+    if (Vla.needsConditionalBound(c, expr_qt)) return c.fail(n, "unsupported branch-dependent C variable array extent", .{});
     if (yes_expr != null and no_expr != null and constantCondition(c.tree, cond)) {
         if (c.tree.value_map.get(cond)) |v| if (v.is(.int, c.tree.comp))
             return value(c, if (v.toBool(c.tree.comp)) yes_expr.? else no_expr.?);
     }
-    const expr_qt = n.qt(c.tree);
     const ty = if (Abi.storedAggregate(expr_qt, c.tree.comp)) try c.b.ptrType(.default) else try c.ty(expr_qt, n);
     const yes = try c.w.block(0, "cond.true");
     const no = try c.w.block(0, "cond.false");
@@ -304,9 +308,10 @@ fn arith(c: anytype, n: N, bin: Tree.Node.Binary) Error!B.Value {
                 const ty = try c.ty(bin.qt, n);
                 const a = try c.w.cast(.ptrtoint, try value(c, bin.lhs), ty, "");
                 const b = try c.w.cast(.ptrtoint, try value(c, bin.rhs), ty, "");
-                const size = if (ptr.child.is(comp, .void) or ptr.child.is(comp, .func)) 1 else ptr.child.sizeof(c.tree.comp);
-                if (size == 0) return c.fail(n, "unsupported subtraction of zero-stride pointers", .{});
                 const bytes = try c.w.bin(.sub, a, b, "");
+                if (Vla.dynamicArray(ptr.child, comp)) return c.w.bin(.sdiv, bytes, try Vla.size(c, ptr.child, n), "");
+                const size = if (ptr.child.is(comp, .void) or ptr.child.is(comp, .func)) 1 else ptr.child.sizeofOrNull(c.tree.comp) orelse return c.fail(n, "pointer subtraction requires a complete C object type", .{});
+                if (size == 0) return c.fail(n, "unsupported subtraction of zero-stride pointers", .{});
                 if (size == 1) return bytes;
                 return c.w.bin(.sdiv, bytes, try c.b.intValue(ty, size), "");
             }
@@ -429,9 +434,13 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .float_literal,
         .enumeration_ref,
         .alignof_expr,
-        .sizeof_expr,
         .builtin_types_compatible_p,
         => return literal(c, n),
+        .sizeof_expr => |query| {
+            if (!Vla.dynamicArray(query.operand_qt, c.tree.comp)) return literal(c, n);
+            if (query.expr) |expr| _ = try value(c, expr);
+            return Vla.size(c, query.operand_qt, n);
+        },
         .paren_expr, .plus_expr => |un| return value(c, un.operand),
         .imaginary_literal => |un| {
             const v = try value(c, un.operand);
@@ -476,6 +485,7 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .cast => |cast| {
             const operand = cast.operand;
             const source = operand.qt(c.tree);
+            if (!cast.implicit) _ = try Vla.captureType(c, cast.qt);
             switch (cast.kind) {
                 .lval_to_rval => return load(c, operand, try address(c, operand)),
                 .function_to_pointer, .array_to_pointer => return address(c, operand),

@@ -10,6 +10,7 @@ const Expr = @import("llvm_expr.zig");
 const Abi = @import("llvm_abi.zig");
 const Globals = @import("llvm_globals.zig");
 const Bits = @import("llvm_bit_fields.zig");
+const Vla = @import("llvm_vla.zig");
 const Debug = @import("llvm_debug.zig");
 const Aliases = @import("llvm_aliases.zig");
 const Error = Compilation.Error;
@@ -123,6 +124,7 @@ const Context = struct {
     bindings: std.AutoHashMapUnmanaged(Node.Index, Builder.Value) = .empty,
     labels: std.StringHashMapUnmanaged(Block) = .empty,
     guarded_functions: std.AutoHashMapUnmanaged(Builder.Function.Index, void) = .empty,
+    vla: Vla.State = .{},
     file_declarations: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
     inline_definitions: std.StringHashMapUnmanaged(Node.Index) = .empty,
     needed_inline: std.ArrayList(Node.Index) = .empty,
@@ -274,13 +276,20 @@ const Context = struct {
         var wip = try Wip.init(c.b, .{ .function = idx, .strip = !c.options.debug_lines });
         defer wip.deinit();
         c.w = &wip;
+        defer c.vla.deinit(c.tree.comp.gpa);
         if (c.options.stack_protector_all) try c.requireStackGuard(n, "all function definitions");
         c.labels.clearRetainingCapacity();
         c.enter(try wip.block(0, "entry"));
         if (c.options.debug_lines) try Debug.function(c, n, idx);
         const signature = f.qt.base(c.tree.comp).type.func;
         try Abi.parameters(c, signature, n);
+        for (signature.params) |p| _ = try Vla.captureType(c, p.qt);
         try c.statement(body);
+        const end_cursor = c.w.cursor;
+        const ended = c.terminated;
+        try Vla.finish(c);
+        c.w.cursor = end_cursor;
+        c.terminated = ended;
         if (!c.terminated) {
             // Both branches of a final if/else may already have returned.
             // All targets, including backward gotos, are known at this point.
@@ -378,11 +387,19 @@ const Context = struct {
         if (c.options.debug_lines) try Debug.location(c, n);
         switch (node) {
             .asm_stmt => |node_asm| try @import("llvm_asm.zig").statement(c, n, node_asm),
-            .compound_stmt => |block| for (block.body) |child| try c.statement(child),
+            .compound_stmt => |block| {
+                const depth = c.vla.active.items.len;
+                defer c.vla.active.shrinkRetainingCapacity(depth);
+                for (block.body) |child| try c.statement(child);
+                try Vla.leave(c, n, depth);
+            },
             .decl_stmt => |decl| for (decl.decls) |child| try c.statement(child),
-            .typedef, .empty_decl, .static_assert, .null_stmt, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
+            .typedef => |td| _ = try Vla.declaration(c, n, td.qt, false),
+            .empty_decl, .static_assert, .null_stmt, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
             .variable => |v| {
-                if (v.storage_class == .static or v.storage_class == .@"extern") {
+                const automatic = v.storage_class != .static and v.storage_class != .@"extern";
+                const vla_slot = try Vla.declaration(c, n, v.qt, automatic);
+                if (!automatic) {
                     return Globals.variable(c, n, v.storage_class == .static);
                 }
                 if (v.thread_local) return c.unsupported(n);
@@ -391,7 +408,11 @@ const Context = struct {
                     .asm_label => if (v.storage_class != .register) return c.fail(n, "GNU asm label on a local requires register storage", .{}),
                     else => |attr| return c.fail(n, "unsupported local variable attribute {s}", .{@tagName(attr)}),
                 };
-                const ptr = try c.localSlot(n, v.qt);
+                const ptr = if (vla_slot) |dynamic| blk: {
+                    if (v.initializer != null) return c.fail(n, "initialized variable length C array is unsupported", .{});
+                    try c.bind(n, dynamic);
+                    break :blk dynamic;
+                } else try c.localSlot(n, v.qt);
                 if (v.initializer) |init| try c.initialize(ptr, v.qt, init);
             },
             .return_stmt => |ret| {
@@ -423,11 +444,11 @@ const Context = struct {
                 const no = if (s.else_body != null) try c.w.block(0, "if.else") else end;
                 try c.condition(s.cond, yes, no);
                 c.enter(yes);
-                try c.statement(s.then_body);
+                try c.scopedStatement(s.then_body);
                 try c.jump(end);
                 if (s.else_body) |other| {
                     c.enter(no);
-                    try c.statement(other);
+                    try c.scopedStatement(other);
                     try c.jump(end);
                 }
                 c.enter(end);
@@ -435,13 +456,15 @@ const Context = struct {
             .labeled_stmt => |s| {
                 const dest = try c.label(s.label_tok);
                 try c.jump(dest);
+                try Vla.label(c, dest);
                 c.enter(dest);
                 try c.statement(s.body);
             },
-            .goto_stmt => |s| try c.jump(try c.label(s.label_tok)),
+            .goto_stmt => |s| try Vla.go(c, n, try c.label(s.label_tok)),
             .switch_stmt => |s| try c.switchStatement(s),
             .case_stmt => |s| {
                 const sw = c.current_switch orelse return c.unsupported(n);
+                if (c.vla.active.items.len != c.vla.switch_depth) return c.fail(n, "case enters the scope of a variably modified C declaration", .{});
                 if (s.end != null) return c.fail(n, "unsupported GNU case range", .{});
                 const dest = try c.w.block(0, "switch.case");
                 try sw.cases.append(c.tree.comp.gpa, .{
@@ -454,6 +477,7 @@ const Context = struct {
             },
             .default_stmt => |s| {
                 const sw = c.current_switch orelse return c.unsupported(n);
+                if (c.vla.active.items.len != c.vla.switch_depth) return c.fail(n, "default enters the scope of a variably modified C declaration", .{});
                 const dest = try c.w.block(0, "switch.default");
                 sw.default = dest;
                 try c.jump(dest);
@@ -463,13 +487,29 @@ const Context = struct {
             .while_stmt => |s| try c.loop(s.cond, null, s.body, false),
             .do_while_stmt => |s| try c.loop(s.cond, null, s.body, true),
             .for_stmt => |s| {
+                const depth = c.vla.active.items.len;
+                defer c.vla.active.shrinkRetainingCapacity(depth);
                 if (s.init) |init| try c.statement(init);
                 try c.loop(s.cond, s.incr, s.body, false);
+                try Vla.leave(c, n, depth);
             },
-            .break_stmt => try c.jump(c.break_dest orelse return c.unsupported(n)),
-            .continue_stmt => try c.jump(c.continue_dest orelse return c.unsupported(n)),
+            .break_stmt => {
+                try Vla.leave(c, n, c.vla.break_depth);
+                try c.jump(c.break_dest orelse return c.unsupported(n));
+            },
+            .continue_stmt => {
+                try Vla.leave(c, n, c.vla.continue_depth);
+                try c.jump(c.continue_dest orelse return c.unsupported(n));
+            },
             else => _ = try Expr.value(c, n),
         }
+    }
+
+    fn scopedStatement(c: *Context, n: Node.Index) Error!void {
+        const depth = c.vla.active.items.len;
+        defer c.vla.active.shrinkRetainingCapacity(depth);
+        try c.statement(n);
+        try Vla.leave(c, n, depth);
     }
 
     fn subobjectType(qt: QualType, access: Builder.MemoryAccessKind) QualType {
@@ -635,18 +675,24 @@ const Context = struct {
         const end = try c.w.block(0, "switch.end");
         const saved_break = c.break_dest;
         const saved_switch = c.current_switch;
+        const break_depth = c.vla.break_depth;
+        const switch_depth = c.vla.switch_depth;
         var sw: Switch = .{ .qt = s.cond.qt(c.tree) };
         defer sw.cases.deinit(c.tree.comp.gpa);
         defer {
             c.break_dest = saved_break;
             c.current_switch = saved_switch;
+            c.vla.break_depth = break_depth;
+            c.vla.switch_depth = switch_depth;
         }
         c.current_switch = &sw;
         c.break_dest = end;
+        c.vla.break_depth = c.vla.active.items.len;
+        c.vla.switch_depth = c.vla.active.items.len;
         // Code before the first case can only be entered through a C label.
         // Discover the cases as we lower the body (nested switches own theirs).
         c.enter(try c.w.block(0, "switch.preamble"));
-        try c.statement(s.body);
+        try c.scopedStatement(s.body);
         try c.jump(end);
         c.w.cursor = .{ .block = from, .instruction = @intCast(from.ptrConst(c.w).instructions.items.len) };
         if (c.options.debug_lines) try Debug.location(c, s.cond);
@@ -663,17 +709,23 @@ const Context = struct {
         const advance = if (incr != null) try c.w.block(0, "loop.incr") else test_block;
         const saved_break = c.break_dest;
         const saved_continue = c.continue_dest;
+        const break_depth = c.vla.break_depth;
+        const continue_depth = c.vla.continue_depth;
         defer {
             c.break_dest = saved_break;
             c.continue_dest = saved_continue;
+            c.vla.break_depth = break_depth;
+            c.vla.continue_depth = continue_depth;
         }
         c.break_dest = end;
         c.continue_dest = advance;
+        c.vla.break_depth = c.vla.active.items.len;
+        c.vla.continue_depth = c.vla.active.items.len;
         try c.jump(if (do_first) body_block else test_block);
         c.enter(test_block);
         if (cond) |expr| try c.condition(expr, body_block, end) else try c.jump(body_block);
         c.enter(body_block);
-        try c.statement(body);
+        try c.scopedStatement(body);
         try c.jump(advance);
         if (incr) |expr| {
             c.enter(advance);

@@ -203,18 +203,24 @@ pub fn booleanLoad(c: anytype, n: N, byte: B.Value, qt: QualType) Error!B.Value 
 
 pub fn bounds(c: anytype, n: N, array_qt: QualType, index_qt: QualType, index: B.Value, one_past: bool) Error!void {
     const arr = array_qt.get(c.tree.comp, .array) orelse return;
+    const word = try intptr(c);
     const len = switch (arr.len) {
-        .fixed, .static => |len| len,
+        .fixed, .static => |len| try c.b.intValue(word, len),
+        .variable => |expr| try @import("llvm_vla.zig").length(c, expr, false),
         else => return c.fail(n, "unsupported dynamically bounded C sanitizer access", .{}),
     };
-    const word = try intptr(c);
     // Widen narrow indexes with the source signedness before comparing with
     // size_t, so negative signed indexes fail the unsigned bounds check.
     const bits = index.typeOfWip(c.w).scalarBits(c.b);
     const check_ty = if (bits > word.scalarBits(c.b)) index.typeOfWip(c.w) else word;
     const idx = try c.w.cast(if (index_qt.signedness(c.tree.comp) == .signed) .sext else .zext, index, check_ty, "");
-    const ok = try c.w.icmp(if (one_past) .ule else .ult, idx, try c.b.intValue(check_ty, len), "");
+    const ok = try c.w.icmp(if (one_past) .ule else .ult, idx, try c.w.cast(.zext, len, check_ty, ""), "");
     try guard(c, n, ok, "out_of_bounds", &.{ try source(c, n), try descriptor(c, array_qt), try descriptor(c, index_qt) }, &.{index});
+}
+
+pub fn vlaBound(c: anytype, n: N, qt: QualType, v: B.Value, sign: std.builtin.Signedness) Error!void {
+    const ok = try c.w.icmp(if (sign == .signed) .sgt else .ne, v, try c.b.intValue(v.typeOfWip(c.w), 0), "");
+    try guard(c, n, ok, "vla_bound_not_positive", &.{ try source(c, n), try descriptor(c, qt) }, &.{v});
 }
 
 pub const AccessKind = enum(u8) { load = 0, store = 1, member_access = 3 };
@@ -234,10 +240,9 @@ pub fn pointerAccess(c: anytype, n: N, qt: QualType, ptr: B.Value, kind: AccessK
     }, &.{addr});
 }
 
-pub fn pointerOffset(c: anytype, n: N, ptr: B.Value, idx: B.Value, size: u64, subtract: bool, signedness: std.builtin.Signedness) Error!void {
+pub fn pointerOffset(c: anytype, n: N, ptr: B.Value, idx: B.Value, stride: B.Value, subtract: bool, signedness: std.builtin.Signedness) Error!void {
     const word = try intptr(c);
     const zero = try c.b.intValue(word, 0);
-    const stride = try c.b.intValue(word, size);
     const displacement = if (subtract) try c.w.neg(idx, "") else idx;
     const pair = try c.w.callIntrinsic(.normal, .none, .@"smul.with.overflow", &.{word}, &.{ displacement, stride }, "");
     const offset = try c.w.extractValue(pair, &.{0}, "");

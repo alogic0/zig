@@ -9020,7 +9020,7 @@ fn computeOffsetExtra(p: *Parser, node: Node.Index, offset_so_far: *Value) !Valu
         .decl_ref_expr => return p.pointerValue(node, offset_so_far.*),
         .array_access_expr => |access| {
             const index_val = p.tree.value_map.get(access.index) orelse return .{};
-            var size = try Value.int(access.qt.sizeof(p.comp), p.comp);
+            var size = try Value.int(access.qt.sizeofOrNull(p.comp) orelse return .{}, p.comp);
             const mul_overflow = try size.mul(size, index_val, p.comp.type_store.ptrdiff, p.comp);
 
             const add_overflow = try offset_so_far.add(size, offset_so_far.*, p.comp.type_store.ptrdiff, p.comp);
@@ -9356,7 +9356,9 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 try p.err(tok, .pointer_arith_void, .{p.tokSlice(tok)});
             }
 
-            if (operand_qt.sizeofOrNull(p.comp) != null) {
+            if (operand_qt.sizeofOrNull(p.comp) != null or
+                (operand_qt.is(p.comp, .array) and !operand_qt.hasIncompleteSize(p.comp)))
+            {
                 var requested_align: ?u32 = null;
                 if (opt_node) |node| if (p.getNode(node, .decl_ref_expr)) |decl_ref| {
                     requested_align = p.tree.attr_map.requestedAlignment(decl_ref.decl, p.comp);

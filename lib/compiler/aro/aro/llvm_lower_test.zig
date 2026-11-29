@@ -747,3 +747,21 @@ test "C long double complex preserves its memory stride and both x87 return lane
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
     }
 }
+
+test "C VLA runtime dimensions and dynamic stack scopes" {
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\int linked(int n, int m, int *base) {
+        \\    int (*p)[n] = (void*)base;
+        \\    { int a[m]; a[m-1] = n; p[1][0] = a[m-1]; }
+        \\    return sizeof *p + p[1][0];
+        \\}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "alloca i8,i64", "llvm.stacksave.p0", "llvm.stackrestore.p0", "mul i64", "getelementptr i8" }) |token| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), token) != null);
+    }
+}
