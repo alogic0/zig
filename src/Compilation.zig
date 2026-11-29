@@ -5564,14 +5564,29 @@ fn compileAroObject(
     try argv.append(optimization.ccFlag());
     try argv.append(if (debug_lines) "-g" else "-g0");
     try argv.appendSlice(&.{ "-o", raw_path, source.src_path });
-    try comp.runCObjectTool(arena, c_object, argv.items);
-    tools.emitter.emitC(comp, arena, raw_path, object_path, target, debug_lines, optimization) catch |err| switch (err) {
+    const reply = try comp.runCObjectTool(arena, c_object, argv.items);
+    const has_module_asm = mem.eql(u8, reply, "gnu-assembly\n");
+    if (reply.len != 0 and !has_module_asm)
+        return comp.failCObj(c_object, "unexpected response from the SDK C frontend", .{});
+    const output = if (has_module_asm) try std.fmt.allocPrint(arena, "{s}.s", .{object_path}) else object_path;
+    defer if (has_module_asm) Io.Dir.cwd().deleteFile(comp.io, output) catch {};
+    tools.emitter.emitC(comp, arena, raw_path, output, target, debug_lines, optimization, has_module_asm) catch |err| switch (err) {
         error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
         else => |e| return e,
     };
+    if (has_module_asm) {
+        const gas = tools.assembler orelse return comp.failCObj(c_object, "file-scope C assembly requires SDK bin/as", .{});
+        const deps = try std.fmt.allocPrint(arena, "{s}.as.d", .{object_path});
+        defer Io.Dir.cwd().deleteFile(comp.io, deps) catch {};
+        // object_path is the driver's unique temporary product. updateCObject
+        // publishes it only after assembly and both dependency reads succeed.
+        errdefer Io.Dir.cwd().deleteFile(comp.io, object_path) catch {};
+        _ = try comp.runCObjectTool(arena, c_object, &.{ gas.path, "--64", "--noexecstack", "--MD", deps, "-o", object_path, output });
+        try comp.recordGasIncludes(arena, man, c_object, deps, output);
+    }
 }
 
-fn runCObjectTool(comp: *Compilation, arena: Allocator, c_object: *CObject, argv: []const []const u8) link.Error!void {
+fn runCObjectTool(comp: *Compilation, arena: Allocator, c_object: *CObject, argv: []const []const u8) link.Error![]const u8 {
     if (comp.verbose_cc) try dumpArgv(comp.io, argv);
     const result = std.process.run(arena, comp.io, .{
         .argv = argv,
@@ -5583,6 +5598,7 @@ fn runCObjectTool(comp: *Compilation, arena: Allocator, c_object: *CObject, argv
     };
     if (!result.term.success()) return comp.failCObj(c_object, "{s} {f}: {s}", .{ argv[0], result.term, result.stderr });
     if (result.stderr.len != 0) log.warn("{s}", .{result.stderr});
+    return result.stdout;
 }
 
 fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c_object: *CObject, ext: FileExt, dep_path: ?[]const u8, object_path: []const u8) link.Error!void {
@@ -5639,11 +5655,11 @@ fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c
     }
     if (cpp) {
         try pp.appendSlice(&.{ "-o", input, source.src_path });
-        try comp.runCObjectTool(arena, c_object, pp.items);
+        _ = try comp.runCObjectTool(arena, c_object, pp.items);
     }
     try as_argv.appendSlice(&.{ "-o", object_path, input });
     errdefer Io.Dir.cwd().deleteFile(comp.io, object_path) catch {};
-    try comp.runCObjectTool(arena, c_object, as_argv.items);
+    _ = try comp.runCObjectTool(arena, c_object, as_argv.items);
     // GNU as --noexecstack overwrites even an explicit executable section in
     // the source. Apply the SDK default only when the source omitted the note.
     if (!explicit_stack) {
@@ -5653,7 +5669,7 @@ fn assembleCObject(comp: *Compilation, arena: Allocator, man: *Cache.Manifest, c
         };
         if (!has_note) {
             try as_argv.insert(1, "--noexecstack");
-            try comp.runCObjectTool(arena, c_object, as_argv.items);
+            _ = try comp.runCObjectTool(arena, c_object, as_argv.items);
         }
     }
     if (cpp) try comp.recordGasIncludes(arena, man, c_object, gas_deps, input);

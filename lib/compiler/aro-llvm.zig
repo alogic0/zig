@@ -63,4 +63,8 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     const path = d.output_name.?;
     builder.printToFilePath(d.comp.io, d.comp.cwd, path) catch |err|
         return d.fatal("unable to write C LLVM IR '{s}': {s}", .{ path, @errorName(err) });
+    if (builder.module_asm.items.len != 0) {
+        std.Io.File.stdout().writeStreamingAll(d.comp.io, "gnu-assembly\n") catch |err|
+            return d.fatal("unable to report file-scope assembly: {s}", .{@errorName(err)});
+    }
 }

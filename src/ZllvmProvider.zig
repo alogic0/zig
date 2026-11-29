@@ -34,6 +34,7 @@ pub const CTools = struct {
         hash.addListOfBytes(&c_emit_args);
         inline for (std.enums.values(COptimization)) |mode| hash.addBytes(mode.passFlag());
         hash.addBytes("--dwarf-lines");
+        hash.addBytes("--gnu-assembly");
     }
 };
 
@@ -143,12 +144,13 @@ pub const COptimization = enum {
     }
 };
 
-pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool, optimization: COptimization) link.Error!void {
+pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool, optimization: COptimization, gnu_assembly: bool) link.Error!void {
     var flags: std.ArrayList([]const u8) = .empty;
     try flags.appendSlice(arena, &c_emit_args);
     try flags.append(arena, optimization.passFlag());
     try flags.append(arena, if (target.abi == .musl) "--target=x86_64-unknown-linux-musl" else "--target=x86_64-unknown-linux-gnu");
     if (debug_lines) try flags.append(arena, "--dwarf-lines");
+    if (gnu_assembly) try flags.append(arena, "--gnu-assembly");
     try provider.emitRaw(comp, arena, flags.items, raw_path, object_path);
 }
 
