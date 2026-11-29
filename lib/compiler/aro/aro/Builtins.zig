@@ -334,7 +334,11 @@ pub const FromName = struct {
 };
 
 pub fn fromName(comp: *Compilation, name: []const u8) ?FromName {
-    if (fromNameExtra(name, .common)) |found| return found;
+    if (fromNameExtra(name, .common)) |found| {
+        if ((comp.disable_library_builtins or comp.freestanding_language) and found.attributes.lib_function_without_prefix)
+            return null;
+        return found;
+    }
     switch (comp.target.cpu.arch) {
         .aarch64, .aarch64_be => {
             if (fromNameExtra(name, .aarch64)) |found| return found;

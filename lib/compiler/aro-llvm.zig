@@ -54,6 +54,7 @@ fn emit(d: *aro.Driver, source: aro.Source, tree: *const aro.Tree) aro.Compilati
     try aro.llvm_lower.lowerWithOptions(tree, &builder, .{
         .sanitize_undefined = d.sanitize_undefined,
         .stack_protector_strong = d.stack_protector_strong,
+        .strict_fp = d.strict_fp,
         .debug_lines = debug_lines,
         .source_path = source.path,
         .compilation_dir = cwd,

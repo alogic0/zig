@@ -32,6 +32,7 @@ pub const CTools = struct {
             hash.addBytes(&as.sha256);
         }
         hash.addListOfBytes(&c_emit_args);
+        inline for (std.enums.values(COptimization)) |mode| hash.addBytes(mode.passFlag());
         hash.addBytes("--dwarf-lines");
     }
 };
@@ -111,11 +112,41 @@ pub fn emit(
     try provider.emitRaw(comp, arena, &emit_args, opt_path, object_path);
 }
 
-const c_emit_args = emit_args[0 .. emit_args.len - 1].* ++ [_][]const u8{ "--passes=verify", "--noexecstack" };
+const c_emit_args = emit_args[0 .. emit_args.len - 1].* ++ [_][]const u8{"--noexecstack"};
 
-pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool) link.Error!void {
+pub const COptimization = enum {
+    none,
+    speed,
+    size,
+
+    pub fn fromFlag(flag: []const u8) ?COptimization {
+        inline for (std.enums.values(COptimization)) |mode| {
+            if (std.mem.eql(u8, flag, mode.ccFlag())) return mode;
+        }
+        return null;
+    }
+
+    pub fn ccFlag(mode: COptimization) []const u8 {
+        return switch (mode) {
+            .none => "-O0",
+            .speed => "-O3",
+            .size => "-Os",
+        };
+    }
+
+    fn passFlag(mode: COptimization) []const u8 {
+        return switch (mode) {
+            .none => "--passes=verify",
+            .speed => "--passes=verify,release-o3,verify",
+            .size => "--passes=verify,release-oz,verify",
+        };
+    }
+};
+
+pub fn emitC(provider: Provider, comp: *Compilation, arena: std.mem.Allocator, raw_path: []const u8, object_path: []const u8, target: *const std.Target, debug_lines: bool, optimization: COptimization) link.Error!void {
     var flags: std.ArrayList([]const u8) = .empty;
     try flags.appendSlice(arena, &c_emit_args);
+    try flags.append(arena, optimization.passFlag());
     try flags.append(arena, if (target.abi == .musl) "--target=x86_64-unknown-linux-musl" else "--target=x86_64-unknown-linux-gnu");
     if (debug_lines) try flags.append(arena, "--dwarf-lines");
     try provider.emitRaw(comp, arena, flags.items, raw_path, object_path);

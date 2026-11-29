@@ -28,6 +28,7 @@ pub fn lower(tree: *const Tree, builder: *Builder) Error!void {
 pub const Options = struct {
     sanitize_undefined: bool = false,
     stack_protector_strong: bool = false,
+    strict_fp: bool = false,
     debug_lines: bool = false,
     source_path: []const u8 = "",
     compilation_dir: []const u8 = "",
@@ -112,6 +113,8 @@ const Context = struct {
     }
 
     pub fn ty(c: *Context, qt: QualType, n: Node.Index) Error!Builder.Type {
+        if (c.options.strict_fp and qt.is(c.tree.comp, .float))
+            return c.fail(n, "direct C lowering cannot honor the requested floating-point environment", .{});
         return switch (qt.base(c.tree.comp).type) {
             .void => .void,
             .bool => .i1,

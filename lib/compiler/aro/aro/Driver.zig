@@ -49,6 +49,7 @@ diagnostics: *Diagnostics,
 emit_ir: ?*const fn (*Driver, Source, *const Tree) Compilation.Error!void = null,
 sanitize_undefined: bool = false,
 stack_protector_strong: bool = false,
+strict_fp: bool = false,
 assembler_cpp: bool = false,
 
 inputs: std.ArrayList(Source) = .empty,
@@ -468,6 +469,20 @@ pub fn parseArgs(
                 d.comp.langopts.dollars_in_identifiers = false;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fsanitize=undefined")) {
                 d.sanitize_undefined = true;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fno-builtin")) {
+                d.comp.disable_library_builtins = true;
+            } else if (d.emit_ir != null and mem.eql(u8, arg, "-fbuiltin")) {
+                d.comp.disable_library_builtins = false;
+            } else if (d.emit_ir != null and (mem.eql(u8, arg, "-frounding-math") or
+                mem.eql(u8, arg, "-fexcess-precision=standard") or mem.eql(u8, arg, "-ffp-contract=off")))
+            {
+                d.strict_fp = true;
+            } else if (d.emit_ir != null and (mem.eql(u8, arg, "-fno-strict-aliasing") or
+                mem.eql(u8, arg, "-Wa,--noexecstack") or mem.eql(u8, arg, "-Qunused-arguments")))
+            {
+                // This route emits no type-based alias metadata. Its object
+                // provider installs the requested stack note by default.
+                continue;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fstack-protector-strong")) {
                 d.stack_protector_strong = true;
             } else if (d.emit_ir != null and mem.eql(u8, arg, "-fno-stack-protector")) {

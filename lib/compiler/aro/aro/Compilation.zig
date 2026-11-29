@@ -152,6 +152,7 @@ target: Target = .default,
 /// Direct object emission requires ABI-affecting declarations to be preserved.
 strict_object_attributes: bool = false,
 freestanding_language: bool = false,
+disable_library_builtins: bool = false,
 darwin_target_variant: ?Target = null,
 cmodel: std.builtin.CodeModel = .default,
 

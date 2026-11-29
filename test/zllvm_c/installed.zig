@@ -67,6 +67,8 @@ pub fn main(init: std.process.Init) !void {
         return checkDefaults(c, args[2], args[3], args[6]);
     if (args.len == 7 and std.mem.eql(u8, args[5], "gnu"))
         return checkGnuLink(c);
+    if (args.len == 7 and std.mem.eql(u8, args[5], "optimized"))
+        return checkOptimized(c, args[2], args[3]);
     if (args.len == 7) return checkAssembly(c, args[3], args[5], args[6]);
     const month_args = [_][]const u8{ args[2], "-o", "month.o" };
     _ = try c.cc("month", &month_args, true);
@@ -207,6 +209,37 @@ fn checkDefaults(c: Case, month: []const u8, clang: []const u8, reference: []con
         try c.contains(invalid.stderr, "__month_to_secs.c:7:");
         try c.contains(invalid.stderr, "runtime error: index 12 out of bounds");
     }
+}
+
+fn checkOptimized(c: Case, month: []const u8, clang: []const u8) !void {
+    try c.write("policy.c",
+        \\#ifndef __OPTIMIZE__
+        \\#error optimization must be visible to the C source
+        \\#endif
+        \\#if __STDC_HOSTED__
+        \\#error freestanding mode lost
+        \\#endif
+        \\#ifdef __OPTIMIZE_SIZE__
+        \\int answer(void){return 2;}
+        \\#else
+        \\int answer(void){return 3;}
+        \\#endif
+    );
+    try c.write("month-caller.c", "int __month_to_secs(int,int); int main(void){return __month_to_secs(0,0)!=0 || __month_to_secs(2,1)!=5184000 || __month_to_secs(11,0)!=28857600;}\n");
+    for ([_][]const u8{ "-O3", "-Os" }, [_][]const u8{ "release-o3", "release-oz" }, 0..) |opt, passes, index| {
+        const actual = [_][]const u8{ "-std=c99", "-ffreestanding", "-fexcess-precision=standard", "-frounding-math", "-ffp-contract=off", "-fno-strict-aliasing", "-Wa,--noexecstack", "-D_XOPEN_SOURCE=700", "-Qunused-arguments", "-w", opt };
+        _ = try c.cc(passes, &(actual ++ .{ month, "-o", "month.o" }), true);
+        const trace = try c.evidence.readFileAlloc(c.io, try c.arena.print("{s}.execve", .{passes}), c.arena, .limited(128 * 1024));
+        try c.contains(trace, try c.arena.print("--passes=verify,{s},verify", .{passes}));
+        _ = try c.run(try c.arena.print("{s}-link", .{passes}), &.{ clang, "--ld-path=/usr/bin/ld", "-no-pie", "month-caller.c", "month.o", "-o", "month" }, true);
+        _ = try c.run(try c.arena.print("{s}-exec", .{passes}), &.{"./month"}, true);
+        _ = try c.cc(try c.arena.print("{s}-policy", .{passes}), &(actual ++ .{ "policy.c", "-o", "uses.o" }), true);
+        try checkAnswer(c, clang, try c.arena.print("{s}-policy", .{passes}), if (index == 0) 3 else 2);
+    }
+    try c.write("round.c", "double f(double a,double b){return a+b;}\n");
+    const rounding = try c.cc("strict-rounding", &.{ "-O3", "-frounding-math", "round.c", "-o", "round.o" }, false);
+    try c.contains(rounding.stderr, "floating-point environment");
+    _ = try c.cc("unsupported-level", &.{ "-O4", "policy.c", "-o", "unsupported.o" }, false);
 }
 
 fn checkGnuLink(c: Case) !void {

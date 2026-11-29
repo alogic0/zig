@@ -5517,8 +5517,21 @@ fn compileAroObject(
     if (ext == .assembly or ext == .assembly_with_cpp)
         return comp.assembleCObject(arena, man, c_object, ext, dep_path, object_path);
     if (ext != .c) return comp.failCObj(c_object, "unsupported language for direct C object emission", .{});
-    if (mod.optimize_mode != .debug or mod.sanitize_c == .trap)
-        return comp.failCObj(c_object, "direct C compilation supports -O0 with recoverable or disabled UBSan", .{});
+    const COptimization = Config.ZllvmProvider.COptimization;
+    var optimization: COptimization = switch (mod.optimize_mode) {
+        .debug => .none,
+        .fast => .speed,
+        .small => .size,
+        .safe => return comp.failCObj(c_object, "unsupported direct C ReleaseSafe optimization policy", .{}),
+    };
+    // musl selects speed or size per translation unit in a common CRT module.
+    for ([_][]const []const u8{ comp.global_cc_argv, mod.cc_argv, source.extra_flags, source.cache_exempt_flags }) |args| {
+        for (args) |arg| if (mem.startsWith(u8, arg, "-O")) {
+            optimization = COptimization.fromFlag(arg) orelse return comp.failCObj(c_object, "unsupported direct C optimization '{s}'", .{arg});
+        };
+    }
+    if (mod.sanitize_c == .trap)
+        return comp.failCObj(c_object, "trapping UBSan is unsupported by direct C compilation", .{});
     const debug_lines = switch (comp.config.debug_format) {
         .strip => false,
         .dwarf => |format| if (format == .@"32") true else return comp.failCObj(c_object, "only DWARF32 is supported for C objects", .{}),
@@ -5528,7 +5541,7 @@ fn compileAroObject(
         return comp.failCObj(c_object, "unsupported instrumentation or LTO for the direct C frontend", .{});
     if (comp.function_sections or comp.data_sections)
         return comp.failCObj(c_object, "per-definition sections are unsupported by the direct C frontend", .{});
-    if (!mod.red_zone or mod.omit_frame_pointer or mod.patchable_function_entry != 0 or mod.code_model != .default)
+    if (!mod.red_zone or (mod.omit_frame_pointer and optimization == .none) or mod.patchable_function_entry != 0 or mod.code_model != .default)
         return comp.failCObj(c_object, "unsupported x86-64 code generation options for direct C emission", .{});
     if (comp.disable_c_depfile)
         return comp.failCObj(c_object, "caller-managed dependency output is unsupported by the direct C frontend", .{});
@@ -5541,16 +5554,18 @@ fn compileAroObject(
     const cpu = try std.zig.serializeCpuAlloc(arena, target.cpu);
     try argv.append(try std.fmt.allocPrint(arena, "-mcpu={s}", .{cpu}));
     try comp.addCommonCCArgs(arena, &argv, ext, dep_path, mod, .aro);
+    if (mod.no_builtin) try argv.append("-fno-builtin");
     if (mod.stack_protector != 0) try argv.append("-fstack-protector-strong");
     if (mod.sanitize_c == .full) try argv.append("-fsanitize=undefined");
     try argv.appendSlice(comp.global_cc_argv);
     try argv.appendSlice(mod.cc_argv);
     try argv.appendSlice(source.extra_flags);
     try argv.appendSlice(source.cache_exempt_flags);
+    try argv.append(optimization.ccFlag());
     try argv.append(if (debug_lines) "-g" else "-g0");
     try argv.appendSlice(&.{ "-o", raw_path, source.src_path });
     try comp.runCObjectTool(arena, c_object, argv.items);
-    tools.emitter.emitC(comp, arena, raw_path, object_path, target, debug_lines) catch |err| switch (err) {
+    tools.emitter.emitC(comp, arena, raw_path, object_path, target, debug_lines, optimization) catch |err| switch (err) {
         error.AlreadyReported => return comp.failCObj(c_object, "C object provider failed", .{}),
         else => |e| return e,
     };

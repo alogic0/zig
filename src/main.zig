@@ -3369,7 +3369,7 @@ fn buildOutputType(
         (c_emitter_override != null or create_module.opts.use_clang == false or
             (!build_options.have_llvm and create_module.opts.use_clang != true)))
     {
-        if (requested_c_opt) |opt| if (!mem.eql(u8, opt, "-O0"))
+        if (requested_c_opt) |opt| if (Compilation.Config.ZllvmProvider.COptimization.fromFlag(opt) == null)
             fatal("the Aro object frontend does not support {s}", .{opt});
         const bin = fs.path.dirname(self_exe_path).?;
         const frontend = try fs.path.join(arena, &.{ bin, "aro-llvm" });
