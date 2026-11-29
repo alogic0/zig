@@ -68,12 +68,13 @@ pub fn eval(expanded: Builtins.Expanded, p: *Parser, args: []const Tree.Node.Ind
                 const val = p.tree.value_map.get(args[0]) orelse break :blk;
                 return Value.fromBool(val.isNan(p.comp));
             },
-            .__builtin_nan => blk: {
+            .__builtin_nan, .__builtin_nanf => blk: {
                 assert(args.len == 1);
                 const val = p.getDecayedStringLiteral(args[0]) orelse break :blk;
                 const bytes = p.comp.interner.get(val.ref()).bytes;
 
-                const f: Interner.Key.Float = switch (Type.Float.double.bits(p.comp)) {
+                const ty: Type.Float = if (tag == .__builtin_nanf) .float else .double;
+                const f: Interner.Key.Float = switch (ty.bits(p.comp)) {
                     32 => .{ .f32 = makeNan(f32, bytes) },
                     64 => .{ .f64 = makeNan(f64, bytes) },
                     80 => .{ .f80 = makeNan(f80, bytes) },

@@ -6787,14 +6787,18 @@ const CallExpr = union(enum) {
                     .args = args,
                 } }),
             },
-            .builtin => |builtin| return .{
-                .val = if (args_ok) try evalBuiltin(builtin.expanded, p, args) else .{},
-                .qt = return_qt,
-                .node = try p.addNode(.{ .builtin_call_expr = .{
-                    .builtin_tok = builtin.builtin_tok,
+            .builtin => |builtin| {
+                const result: Result = .{
+                    .val = if (args_ok) try evalBuiltin(builtin.expanded, p, args) else .{},
                     .qt = return_qt,
-                    .args = args,
-                } }),
+                    .node = try p.addNode(.{ .builtin_call_expr = .{
+                        .builtin_tok = builtin.builtin_tok,
+                        .qt = return_qt,
+                        .args = args,
+                    } }),
+                };
+                try result.putValue(p);
+                return result;
             },
         }
     }

@@ -445,7 +445,13 @@ pub fn value(c: anytype, n: N) Error!B.Value {
             return if (node == .imag_expr) c.b.zeroInitValue(v.typeOfWip(c.w)) else v;
         },
         .string_literal_expr => return address(c, n),
-        .builtin_call_expr => |b| return Abi.builtin(c, n, b),
+        .builtin_call_expr => |b| {
+            const name = c.tree.tokSlice(b.builtin_tok);
+            if (std.mem.eql(u8, name, "__builtin_inf") or std.mem.eql(u8, name, "__builtin_inff") or
+                std.mem.eql(u8, name, "__builtin_nan") or std.mem.eql(u8, name, "__builtin_nanf"))
+                return literal(c, n);
+            return Abi.builtin(c, n, b);
+        },
         .decl_ref_expr, .deref_expr, .member_access_expr, .member_access_ptr_expr, .compound_literal_expr, .array_access_expr, .compound_assign_dummy_expr => {
             const qt = n.qt(c.tree);
             const ptr = try address(c, n);
