@@ -698,3 +698,28 @@ test "static string pointer tables and alternate integer-array unions preserve b
         try std.testing.expect(std.mem.find(u8, ir.written(), s) != null);
     }
 }
+
+test "C non-prototype calls retain promotions and fixed weak aliases" {
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\static long zero() { return 3; }
+        \\extern __typeof__(zero) weak_zero __attribute__((weak, alias("zero")));
+        \\extern long promoted();
+        \\long call(signed char c, float x, long (*ptr)()) { return promoted(c,x) + ptr(c,x) + weak_zero(); }
+    , &diagnostics.writer, &ir.writer);
+    for ([_][]const u8{ "@weak_zero = weak alias i64 ()", "call i64 @weak_zero()", "call i64 (...) @promoted", "sext i8", "fpext float" }) |needle|
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    for ([_][]const u8{
+        "int old(a) short a; { return a; }",
+        "struct S { long x; }; int ext(); int bad(struct S s) { return ext(s); }",
+    }) |source| {
+        diagnostics.clearRetainingCapacity();
+        ir.clearRetainingCapacity();
+        try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
+        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "fatal error:") != null);
+        try std.testing.expectEqualStrings("", ir.written());
+    }
+}
