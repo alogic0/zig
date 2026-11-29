@@ -13,6 +13,7 @@ fn suffix(c: anytype, n: N, ty: B.Type) Error![]const u8 {
     return switch (ty) {
         .float => "f32",
         .double => "f64",
+        .x86_fp80 => "f80",
         .i1 => "i1",
         .i8 => "i8",
         .i16 => "i16",
@@ -41,7 +42,7 @@ fn intrinsic(c: anytype, n: N, operation: []const u8, overload: []const u8, ret:
 pub fn binary(c: anytype, n: N, tag: B.Function.Instruction.Tag, lhs: B.Value, rhs: B.Value) Error!B.Value {
     if (!c.options.strict_fp) return c.w.bin(tag, lhs, rhs, "");
     const ty = lhs.typeOfWip(c.w);
-    const overload = if (ty == .x86_fp80) "f80" else try suffix(c, n, ty);
+    const overload = try suffix(c, n, ty);
     return intrinsic(c, n, @tagName(tag), overload, ty, &.{
         lhs, rhs, try metadata(c.b, "round.dynamic"), try metadata(c.b, "fpexcept.ignore"),
     });
@@ -62,6 +63,8 @@ pub fn compare(c: anytype, n: N, pred: B.FloatCondition, lhs: B.Value, rhs: B.Va
 pub fn cast(c: anytype, n: N, tag: B.Function.Instruction.Tag, value: B.Value, dest: B.Type) Error!B.Value {
     if (!c.options.strict_fp) return c.w.cast(tag, value, dest, "");
     const src = value.typeOfWip(c.w);
+    if ((src == .x86_fp80 or dest == .x86_fp80) and tag != .fpext and tag != .fptrunc)
+        return c.fail(n, "unsupported constrained conversion between long double and an integer", .{});
     var buf: [16]u8 = undefined;
     const overload = std.fmt.bufPrint(&buf, "{s}.{s}", .{ try suffix(c, n, dest), try suffix(c, n, src) }) catch unreachable;
     const except = try metadata(c.b, "fpexcept.ignore");

@@ -660,3 +660,23 @@ test "C x87 arithmetic preserves dynamic rounding through the typed function bou
     for ([_][]const u8{ "define x86_fp80 @step(x86_fp80", "@llvm.experimental.constrained.fmul.f80", "@llvm.experimental.constrained.fadd.f80", "metadata !\"round.dynamic\"", "metadata !\"fpexcept.ignore\"" }) |needle|
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
 }
+
+test "C x87 quiet and signaling comparisons and rounded conversions use their typed overloads" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(
+        \\int eq(long double x,long double y){return x == y;}
+        \\int lt(long double x,long double y){return x < y;}
+        \\long double widen(float x){return x;}
+        \\long double widen_d(double x){return x;}
+        \\float narrow(long double x){return x;}
+        \\double narrow_d(long double x){return x;}
+    , &diagnostics.writer, &ir.writer, .{ .strict_fp = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "constrained.fcmp.f80", "constrained.fcmps.f80", "constrained.fpext.f80.f32", "constrained.fpext.f80.f64", "constrained.fptrunc.f32.f80", "constrained.fptrunc.f64.f80" }) |needle|
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}
