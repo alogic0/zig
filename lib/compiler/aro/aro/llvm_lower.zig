@@ -89,7 +89,7 @@ const Context = struct {
             .text = msg,
             .kind = .@"fatal error",
             .location = loc.expand(c.tree.comp),
-        }) catch return error.OutOfMemory;
+        }) catch |err| return err;
         return error.FatalError;
     }
 
@@ -178,7 +178,9 @@ const Context = struct {
         for (signature.params, 0..) |p, i| {
             const pn = p.node.unpack() orelse continue;
             const slot = try c.localSlot(pn, p.qt);
-            _ = try wip.store(.normal, wip.arg(@intCast(i)), slot, .fromByteUnits(p.qt.alignof(c.tree.comp)));
+            const arg = wip.arg(@intCast(i));
+            const stored = if (p.qt.is(c.tree.comp, .bool)) try wip.cast(.zext, arg, .i8, "") else arg;
+            _ = try wip.store(.normal, stored, slot, .fromByteUnits(p.qt.alignof(c.tree.comp)));
         }
         try c.statement(body);
         if (!c.terminated) {
@@ -261,10 +263,7 @@ const Context = struct {
                     else => |attr| return c.fail(n, "unsupported local variable attribute {s}", .{@tagName(attr)}),
                 };
                 const ptr = try c.localSlot(n, v.qt);
-                if (v.initializer) |init| {
-                    const val = try Expr.value(c, init);
-                    _ = try c.w.store(if (v.qt.base(c.tree.comp).qt.@"volatile") .@"volatile" else .normal, val, ptr, .fromByteUnits(v.qt.alignof(c.tree.comp)));
-                }
+                if (v.initializer) |init| try c.initialize(ptr, v.qt, init);
             },
             .return_stmt => |ret| {
                 switch (ret.operand) {
@@ -340,6 +339,55 @@ const Context = struct {
             .continue_stmt => try c.jump(c.continue_dest orelse return c.unsupported(n)),
             else => _ = try Expr.value(c, n),
         }
+    }
+
+    fn initialize(c: *Context, slot: Builder.Value, qt: QualType, n: Node.Index) Error!void {
+        const comp = c.tree.comp;
+        const node = n.get(c.tree);
+        const access: Builder.MemoryAccessKind = if (qt.base(comp).qt.@"volatile") .@"volatile" else .normal;
+        const alignment = Builder.Alignment.fromByteUnits(qt.alignof(comp));
+        if (node == .array_init_expr) {
+            const array = qt.get(comp, .array) orelse return c.unsupported(n);
+            const elem_ty = try c.ty(array.elem, n);
+            const count = (try c.ty(qt, n)).aggregateLen(c.b);
+            var index: u64 = 0;
+            for (node.array_init_expr.items) |item| {
+                const child = item.get(c.tree);
+                const len = if (child == .array_filler_expr) child.array_filler_expr.count else 1;
+                if (len > count - index) return c.fail(item, "invalid local C array initializer", .{});
+                if (len == 0) continue;
+                const ptr = try c.w.gep(.normal, elem_ty, slot, &.{try c.b.intValue(.i64, index)}, "");
+                if (child == .array_filler_expr) {
+                    const elem_access = if (array.elem.base(comp).qt.@"volatile") .@"volatile" else access;
+                    const elem_align = Builder.Alignment.fromByteUnits(array.elem.alignof(comp));
+                    if (len == 1 and !elem_ty.isAggregate(c.b)) {
+                        _ = try c.w.store(elem_access, try c.b.zeroInitValue(elem_ty), ptr, elem_align);
+                    } else {
+                        const size = try c.b.intValue(.i64, len * array.elem.sizeof(comp));
+                        _ = try c.w.callMemSet(ptr, elem_align, try c.b.intValue(.i8, 0), size, elem_access, false);
+                    }
+                } else try c.initialize(ptr, array.elem, item);
+                index += len;
+            }
+            if (index != count) return c.fail(n, "incomplete local C array initializer", .{});
+            return;
+        }
+        if (node == .string_literal_expr and qt.is(comp, .array)) {
+            const init = try Globals.initializer(c, n, qt);
+            const name = try c.b.strtabStringFmt(".aro.array.init.{d}", .{@backingInt(n)});
+            const obj = try c.b.addVariable(name, init.typeOf(c.b), .default);
+            obj.ptr(c.b).global.setLinkage(.private, c.b);
+            obj.setMutability(.constant, c.b);
+            try obj.setInitializer(init, c.b);
+            _ = try c.w.callMemCpy(slot, alignment, obj.toValue(c.b), .fromByteUnits(1), try c.b.intValue(.i64, qt.sizeof(comp)), access, false);
+            return;
+        }
+        const val = if (node == .default_init_expr)
+            (try Globals.initializer(c, n, qt)).toValue()
+        else
+            try Expr.value(c, n);
+        const stored = if (qt.is(comp, .bool)) try c.w.cast(.zext, val, .i8, "") else val;
+        _ = try c.w.store(access, stored, slot, alignment);
     }
 
     fn switchStatement(c: *Context, s: Node.SwitchStmt) Error!void {
