@@ -485,16 +485,20 @@ pub fn builtin(c: anytype, n: N, b: Tree.Node.BuiltinCall) Error!B.Value {
     const name = c.tree.tokSlice(b.builtin_tok);
     if (std.mem.eql(u8, name, "__builtin_va_arg")) {
         if (b.args.len != 1) return c.fail(n, "invalid C va_arg operands", .{});
-        if (complexX87(b.qt, c.tree.comp)) {
+        const fp = b.qt.get(c.tree.comp, .float);
+        const scalar_x87 = fp != null and fp.?.bits(c.tree.comp) == 80;
+        if (scalar_x87 or complexX87(b.qt, c.tree.comp)) {
             // In the SysV va_list tag, overflow_arg_area is the pointer at
-            // offset eight. COMPLEX_X87 is always taken from this area.
+            // offset eight. Both x87 types use the aligned overflow area,
+            // independently of the remaining GP and SSE register slots.
             const overflow = try at(c, try Expr.value(c, b.args[0]), 8);
             const ptr = try c.w.load(.normal, .ptr, overflow, .fromByteUnits(8), "");
             const addr = try c.w.cast(.ptrtoint, ptr, .i64, "");
             const rounded = try c.w.bin(.add, addr, try c.b.intValue(.i64, 15), "");
             const base = try c.w.bin(.@"and", rounded, try c.b.intValue(.i64, @as(i64, -16)), "");
             const slot = try c.w.cast(.inttoptr, base, .ptr, "");
-            _ = try c.w.store(.normal, try at(c, slot, 32), overflow, .fromByteUnits(8));
+            _ = try c.w.store(.normal, try at(c, slot, @intCast(b.qt.sizeof(c.tree.comp))), overflow, .fromByteUnits(8));
+            if (scalar_x87) return c.w.load(.normal, .x86_fp80, slot, .fromByteUnits(16), "");
             return spill(c, n, b.qt, slot);
         }
         if (b.qt.getRecord(c.tree.comp) != null) {

@@ -765,3 +765,36 @@ test "C VLA runtime dimensions and dynamic stack scopes" {
         try std.testing.expect(std.mem.find(u8, ir.written(), token) != null);
     }
 }
+
+test "SysV long double va_arg loads an aligned overflow slot" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\long double get(int first, ...) {
+        \\    __builtin_va_list ap; __builtin_va_start(ap, first);
+        \\    long double x = __builtin_va_arg(ap, long double);
+        \\    __builtin_va_end(ap); return x;
+        \\}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "load x86_fp80, ptr", "and i64", "i64 16", "llvm.va_start" }) |token| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), token) != null);
+    }
+}
+
+test "SysV unsigned words convert to and from x87 without changing strict FP options" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(
+        \\long double from_word(unsigned x) {return x;}
+        \\unsigned to_word(long double x) {return x;}
+    , &diagnostics.writer, &ir.writer, .{ .strict_fp = true, .trapping_math = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "zext i32", "trunc i64", "constrained.sitofp.f80.i64", "constrained.fptosi.i64.f80", "round.dynamic", "fpexcept.strict" }) |token| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), token) != null);
+    }
+}
