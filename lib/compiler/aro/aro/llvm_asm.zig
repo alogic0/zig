@@ -52,6 +52,16 @@ fn fixedInput(c: anytype, input: N, name: []const u8) Error!B.Value {
     return c.fail(input, "GNU asm syscall requires a local register bound to {s}", .{name});
 }
 
+fn readsThreadPointer(template: []const u8) bool {
+    const split = std.mem.indexOfAny(u8, template, " \t") orelse return false;
+    const mnemonic = template[0..split];
+    if (!std.mem.eql(u8, mnemonic, "mov") and !std.mem.eql(u8, mnemonic, "movq")) return false;
+    var operands = std.mem.splitScalar(u8, template[split..], ',');
+    const source = std.mem.trim(u8, operands.first(), " \t");
+    const destination = std.mem.trim(u8, operands.next() orelse return false, " \t");
+    return operands.next() == null and std.mem.eql(u8, source, "%%fs:0") and std.mem.eql(u8, destination, "%0");
+}
+
 pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     const target = c.tree.comp.target;
     if (target.cpu.arch != .x86_64 or target.os.tag != .linux)
@@ -62,6 +72,20 @@ pub fn statement(c: anytype, n: N, asm_node: Tree.Node.AsmStmt) Error!void {
     const template = std.mem.trim(u8, try literal(c, asm_node.asm_str), " \t\r\n");
     const atomic = @import("llvm_atomic_asm.zig");
     if (atomic.parse(template)) |op| return atomic.lower(c, n, asm_node, op);
+    if (readsThreadPointer(template)) {
+        if (asm_node.quals.@"volatile" or asm_node.clobbers.len != 0 or asm_node.inputs.len != 0 or asm_node.outputs.len != 1)
+            return c.fail(n, "GNU asm thread-pointer read requires one output and no volatile qualifier, clobbers or inputs", .{});
+        const output = asm_node.outputs[0];
+        if (!std.mem.eql(u8, try literal(c, output.constraint), "=r"))
+            return c.fail(output.constraint, "GNU asm thread-pointer read requires a register output", .{});
+        const qt = output.expr.qt(c.tree);
+        if (!qt.isInt(c.tree.comp) or try c.ty(qt, output.expr) != .i64)
+            return c.fail(output.expr, "GNU asm thread-pointer read requires a 64-bit integer output", .{});
+        const dest = try Expr.address(c, output.expr);
+        const ty = try c.b.fnType(.i64, &.{}, .normal);
+        const result = try c.w.callAsm(.none, ty, .{}, try c.b.string(" movq %fs:0, ${0}"), try c.b.string("=r,~{dirflag},~{fpsr},~{flags}"), &.{}, "");
+        return Expr.store(c, output.expr, dest, result);
+    }
     const is_syscall = std.mem.eql(u8, template, "syscall");
     const is_hlt = std.mem.eql(u8, template, "hlt");
     if (!is_syscall and template.len != 0 and !std.mem.eql(u8, template, "pause") and !is_hlt)

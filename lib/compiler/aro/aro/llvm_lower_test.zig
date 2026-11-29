@@ -600,3 +600,28 @@ test "C GNU noinline survives prototypes and remains scoped to its function" {
     try std.testing.expect(std.mem.find(u8, ir.written(), "noinline") != null);
     try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 @kept(") != null);
 }
+test "C GNU asm reads the x86-64 thread pointer into a word register" {
+    if (@import("builtin").target.cpu.arch != .x86_64 or @import("builtin").target.os.tag != .linux)
+        return error.SkipZigTest;
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    try emit(
+        \\unsigned long tp(void) { unsigned long r; __asm__("mov %%fs:0,%0" : "=r"(r)); return r; }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "asm \" movq %fs:0, ${0}\", \"=r,~{dirflag},~{fpsr},~{flags}\"") != null);
+    for ([_][]const u8{
+        "long f(void) { long v; __asm__(\"mov %%gs:0,%0\" : \"=r\"(v)); return v; }",
+        "long f(void) { long v; __asm__(\"mov %%fs:8,%0\" : \"=r\"(v)); return v; }",
+        "int f(void) { int v; __asm__(\"mov %%fs:0,%0\" : \"=r\"(v)); return v; }",
+        "long f(void) { long v; __asm__(\"mov %%fs:0,%0\" : \"=a\"(v)); return v; }",
+        "long f(void) { long v; __asm__ volatile(\"mov %%fs:0,%0\" : \"=r\"(v)); return v; }",
+    }) |source| {
+        diagnostics.clearRetainingCapacity();
+        ir.clearRetainingCapacity();
+        try std.testing.expectError(error.FatalError, emit(source, &diagnostics.writer, &ir.writer));
+        try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:") != null);
+        try std.testing.expectEqualStrings("", ir.written());
+    }
+}
