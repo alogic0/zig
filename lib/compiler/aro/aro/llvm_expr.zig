@@ -20,6 +20,7 @@ fn needsAddressCanary(c: anytype, n: N) Error!bool {
 const Error = @import("Compilation.zig").Error;
 const QualType = @import("TypeStore.zig").QualType;
 const Interner = @import("../backend.zig").Interner;
+const Abi = @import("llvm_abi.zig");
 const Sanitize = @import("llvm_sanitize.zig");
 const Debug = @import("llvm_debug.zig");
 
@@ -39,6 +40,8 @@ fn addressMode(c: anytype, n: N, allow_one_past: bool) Error!B.Value {
     if (c.options.debug_lines) try Debug.location(c, n);
     switch (n.get(c.tree)) {
         .decl_ref_expr => |ref| return c.lookup(ref.decl),
+        .member_access_expr, .member_access_ptr_expr => |a| return Abi.memberAddress(c, n, a, n.get(c.tree) == .member_access_ptr_expr),
+        .compound_literal_expr => |lit| return Abi.literal(c, n, lit),
         .paren_expr => |un| return addressMode(c, un.operand, allow_one_past),
         .deref_expr => |un| return value(c, un.operand),
         .compound_assign_dummy_expr => return c.compound_value orelse c.fail(n, "missing compound assignment target", .{}),
@@ -111,6 +114,7 @@ fn load(c: anytype, n: N, ptr: B.Value) Error!B.Value {
             return Sanitize.booleanLoad(c, n, byte, qt);
         }
     }
+    if (qt.getRecord(c.tree.comp) != null) return Abi.spill(c, n, qt, ptr);
     return c.w.load(access, try c.ty(qt, n), ptr, .fromByteUnits(qt.alignof(c.tree.comp)), "");
 }
 
@@ -120,6 +124,7 @@ fn store(c: anytype, n: N, ptr: B.Value, val: B.Value) Error!void {
     if (qt.is(c.tree.comp, .atomic)) return c.fail(n, "unsupported atomic C store", .{});
     const access = volatileAccess(qt, c);
     if (c.options.sanitize_undefined) try checkAccess(c, origin, qt, ptr, access, true);
+    if (qt.getRecord(c.tree.comp) != null) return Abi.copy(c, n, qt, ptr, val);
     // C _Bool occupies one byte in an object even though expression values
     // use i1. Materialize the canonical 0/1 representation on each write.
     const stored = if (qt.is(c.tree.comp, .bool)) try c.w.cast(.zext, val, .i8, "") else val;
@@ -307,29 +312,7 @@ fn callExpr(c: anytype, n: N, call: Tree.Node.Call) Error!B.Value {
     const callable = call.callee.qt(c.tree);
     const fn_qt = if (callable.get(comp, .pointer)) |ptr| ptr.child else callable;
     const func = fn_qt.get(comp, .func) orelse return c.fail(n, "unsupported C callee", .{});
-    switch (func.cc) {
-        .default, .cdecl, .sysv_abi => {},
-        else => return c.fail(n, "unsupported C calling convention", .{}),
-    }
-    if (func.kind == .old_style) return c.fail(n, "unsupported old-style C prototype", .{});
-    const ty = try c.ty(fn_qt, n);
-    const params = ty.functionParameters(c.b);
-    if (call.args.len < params.len or (func.kind == .normal and call.args.len != params.len))
-        return c.fail(n, "unsupported C call argument count", .{});
-    const args = try comp.gpa.alloc(B.Value, call.args.len);
-    defer comp.gpa.free(args);
-    const callee = try value(c, call.callee);
-    for (call.args, args, 0..) |arg, *out, i| {
-        out.* = try value(c, arg);
-        const arg_ty = out.*.typeOfWip(c.w);
-        if (i < params.len) {
-            if (arg_ty != params[i]) return c.fail(arg, "unsupported C ABI argument conversion", .{});
-        } else if (!arg_ty.isInteger(c.b) and !arg_ty.isPointer(c.b) and arg_ty != .double) {
-            return c.fail(arg, "unsupported C variadic argument", .{});
-        }
-    }
-    const result = try c.w.call(.normal, .ccc, .none, ty, callee, args, "");
-    return if (ty.functionReturn(c.b) == .void) .none else result;
+    return Abi.call(c, n, call, func);
 }
 
 fn increment(c: anytype, n: N, un: Tree.Node.Unary, decrement: bool, post: bool) Error!B.Value {
@@ -378,7 +361,8 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         => return literal(c, n),
         .paren_expr, .plus_expr => |un| return value(c, un.operand),
         .string_literal_expr => return address(c, n),
-        .decl_ref_expr, .deref_expr, .array_access_expr, .compound_assign_dummy_expr => {
+        .builtin_call_expr => |b| return Abi.builtin(c, n, b),
+        .decl_ref_expr, .deref_expr, .member_access_expr, .member_access_ptr_expr, .compound_literal_expr, .array_access_expr, .compound_assign_dummy_expr => {
             const qt = n.qt(c.tree);
             const ptr = try address(c, n);
             if (qt.is(c.tree.comp, .array) or qt.is(c.tree.comp, .func)) return ptr;

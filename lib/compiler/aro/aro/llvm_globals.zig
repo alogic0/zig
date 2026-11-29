@@ -113,6 +113,24 @@ pub fn initializer(c: anytype, n: Node, qt: QualType) Error!Builder.Constant {
     const node = n.get(c.tree);
     switch (node) {
         .default_init_expr => return c.b.zeroInitConst(ty),
+        .struct_init_expr => |init| {
+            const r = qt.get(comp, .@"struct") orelse return c.fail(n, "invalid C struct initializer", .{});
+            if (init.items.len != r.fields.len) return c.fail(n, "invalid C struct initializer length", .{});
+            const fields = try comp.gpa.alloc(Builder.Constant, r.fields.len);
+            defer comp.gpa.free(fields);
+            for (r.fields, init.items, fields) |field, item, *out| {
+                if (field.qt.is(comp, .bool)) {
+                    const value = c.tree.value_map.get(item) orelse {
+                        if (item.get(c.tree) != .default_init_expr) return c.fail(item, "invalid C boolean initializer", .{});
+                        out.* = try c.b.intConst(.i8, 0);
+                        continue;
+                    };
+                    if (!value.is(.int, comp)) return c.fail(item, "invalid C boolean initializer", .{});
+                    out.* = try c.b.intConst(.i8, @intFromBool(value.toBool(comp)));
+                } else out.* = try initializer(c, item, field.qt);
+            }
+            return c.b.structConst(ty, fields);
+        },
         .array_init_expr, .string_literal_expr => {
             const array = qt.get(comp, .array) orelse return c.fail(n, "unsupported C string or array initializer", .{});
             const len = switch (array.len) {

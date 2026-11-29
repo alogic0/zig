@@ -66,3 +66,41 @@ test "C object lowering publishes no partial IR when a later definition is unsup
     try std.testing.expect(std.mem.find(u8, diagnostics.written(), "fatal error:") != null);
     try std.testing.expectEqualStrings("", ir.written());
 }
+
+test "C SysV lowering classifies register and memory records and promoted varargs" {
+    const target = @import("builtin").target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux) return error.SkipZigTest;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\struct Small { int a, b; };
+        \\struct Mixed { double a; long b; };
+        \\struct Big { long a, b, c; };
+        \\struct Small small(struct Small x) { return x; }
+        \\struct Mixed mixed(struct Mixed x) { return x; }
+        \\struct Big big(struct Big x) { return x; }
+        \\double variadic(int fixed, ...);
+        \\double promoted(signed char c, float f) { return variadic(1, c, f); }
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{
+        "define i64 @small(i64",            "define { double, i64 } @mixed(double", "sret({ i64, i64, i64 })",
+        "byval({ i64, i64, i64 })",         "sext i8",                              "fpext float",
+        "call double (i32, ...) @variadic",
+    }) |needle| try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}
+
+test "C SysV lowering diagnoses a packed aggregate before writing IR" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try std.testing.expectError(error.FatalError, emit(
+        \\struct __attribute__((packed)) Odd { char a; long b; };
+        \\struct Odd packed_value(struct Odd x) { return x; }
+    , &diagnostics.writer, &ir.writer));
+    try std.testing.expect(std.mem.find(u8, diagnostics.written(), "case.c:2:") != null);
+    try std.testing.expectEqualStrings("", ir.written());
+}

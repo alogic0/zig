@@ -1,0 +1,339 @@
+//! x86-64 System V C record layout and call lowering. A record expression is
+//! represented by the address of its bytes. Only the boundary representation
+//! splits small records into integer and SSE eightbytes.
+const std = @import("std");
+const B = std.zig.llvm.Builder;
+const Tree = @import("Tree.zig");
+const N = Tree.Node.Index;
+const TS = @import("TypeStore.zig");
+const QT = TS.QualType;
+const Func = TS.Type.Func;
+const Error = @import("Compilation.zig").Error;
+const Expr = @import("llvm_expr.zig");
+const Sanitize = @import("llvm_sanitize.zig");
+
+pub fn recordType(c: anytype, qt: QT, n: N) Error!B.Type {
+    const comp = c.tree.comp;
+    const r = qt.get(comp, .@"struct") orelse return c.fail(n, "unsupported C union layout", .{});
+    const layout = r.layout orelse return c.fail(n, "incomplete C record layout", .{});
+    if (layout.size_bits == 0) return c.fail(n, "unsupported empty C record", .{});
+    const fields = try comp.gpa.alloc(B.Type, r.fields.len);
+    defer comp.gpa.free(fields);
+    var pos: u64 = 0;
+    var max_alignment: u64 = 1;
+    for (r.fields, fields) |f, *out| {
+        if (f.bit_width != .null) return c.fail(n, "unsupported C bit-field layout", .{});
+        const alignment = f.qt.alignof(comp);
+        const size = f.qt.sizeofOrNull(comp) orelse return c.fail(n, "unsupported flexible record member", .{});
+        pos = std.mem.alignForward(u64, pos, alignment);
+        if (f.layout.offset_bits != pos * 8) return c.fail(n, "unsupported non-natural C field alignment", .{});
+        out.* = if (f.qt.is(comp, .bool)) .i8 else try c.ty(f.qt, n);
+        pos += size;
+        max_alignment = @max(max_alignment, alignment);
+    }
+    if (max_alignment != qt.alignof(comp) or std.mem.alignForward(u64, pos, max_alignment) * 8 != layout.size_bits)
+        return c.fail(n, "unsupported packed or over-aligned C record", .{});
+    return c.b.structType(.normal, fields);
+}
+
+const Class = enum { empty, gp, sse };
+const Shape = struct {
+    kind: enum { scalar, registers, memory },
+    lanes: [2]B.Type = .{ .void, .void },
+    count: usize = 0,
+};
+const Registers = struct { gp: usize = 0, sse: usize = 0 };
+
+fn countLeaves(c: anytype, n: N, qt: QT, pos: usize, classes: *[2]Class) Error!void {
+    const comp = c.tree.comp;
+    switch (qt.base(comp).type) {
+        .@"struct" => |record| for (record.fields) |f| {
+            try countLeaves(c, n, f.qt, pos + @as(usize, @intCast(f.layout.offset_bits / 8)), classes);
+        },
+        .array => |arr| {
+            const len = switch (arr.len) {
+                .fixed, .static => |len| len,
+                else => return c.fail(n, "unsupported C ABI array", .{}),
+            };
+            for (0..@intCast(len)) |i| try countLeaves(c, n, arr.elem, pos + i * @as(usize, @intCast(arr.elem.sizeof(comp))), classes);
+        },
+        .int, .bool, .@"enum", .pointer, .float => {
+            const size = qt.sizeof(comp);
+            if (size == 0 or size > 8 or pos / 8 != (pos + size - 1) / 8)
+                return c.fail(n, "unsupported C ABI record leaf", .{});
+            const class: Class = if (qt.is(comp, .float)) .sse else .gp;
+            const dest = &classes[pos / 8];
+            if (class == .gp or dest.* == .empty) dest.* = class;
+        },
+        else => return c.fail(n, "unsupported C ABI record member", .{}),
+    }
+}
+
+fn shape(c: anytype, qt: QT, n: N, regs: ?*Registers) Error!Shape {
+    const comp = c.tree.comp;
+    if (qt.getRecord(comp) == null) {
+        if (regs) |r| {
+            if (qt.is(comp, .float)) {
+                r.sse = @min(r.sse + 1, 8);
+            } else {
+                const size = qt.sizeofOrNull(comp) orelse return c.fail(n, "incomplete C parameter type", .{});
+                if (size > 16) return c.fail(n, "unsupported wide scalar C parameter", .{});
+                const need = (size + 7) / 8;
+                if (r.gp + need <= 6) r.gp += @intCast(need);
+            }
+        }
+        return .{ .kind = .scalar };
+    }
+    _ = try recordType(c, qt, n);
+    const size = qt.sizeof(comp);
+    if (size > 16) return .{ .kind = .memory };
+    var classes = [2]Class{ .empty, .empty };
+    try countLeaves(c, n, qt, 0, &classes);
+    var result: Shape = .{ .kind = .registers, .count = @intCast((size + 7) / 8) };
+    var need: Registers = .{};
+    for (0..result.count) |i| {
+        const bytes: usize = @intCast(@min(8, size - i * 8));
+        result.lanes[i] = switch (classes[i]) {
+            .empty => return c.fail(n, "unsupported C ABI padding eightbyte", .{}),
+            .gp => blk: {
+                need.gp += 1;
+                break :blk try c.b.intType(@intCast(bytes * 8));
+            },
+            .sse => blk: {
+                need.sse += 1;
+                break :blk switch (bytes) {
+                    4 => .float,
+                    8 => .double,
+                    else => return c.fail(n, "unsupported C SSE eightbyte", .{}),
+                };
+            },
+        };
+    }
+    if (regs) |r| {
+        if (r.gp + need.gp > 6 or r.sse + need.sse > 8) return .{ .kind = .memory };
+        r.gp += need.gp;
+        r.sse += need.sse;
+    }
+    return result;
+}
+
+const Signature = struct { ty: B.Type, attrs: B.FunctionAttributes };
+fn extension(c: anytype, qt: QT) ?B.Attribute {
+    const comp = c.tree.comp;
+    const repr = if (qt.get(comp, .@"enum")) |e| e.tag orelse return null else qt;
+    if (repr.is(comp, .bool)) return .zeroext;
+    if (!repr.is(comp, .int) or repr.bitSizeof(comp) >= 32) return null;
+    return if (repr.signedness(comp) == .signed) .signext else .zeroext;
+}
+
+pub fn signature(c: anytype, f: Func, n: N) Error!Signature {
+    switch (f.cc) {
+        .default, .cdecl, .sysv_abi => {},
+        else => return c.fail(n, "unsupported C calling convention", .{}),
+    }
+    if (f.kind == .old_style) return c.fail(n, "unsupported old-style C function", .{});
+    var attrs: B.FunctionAttributes.Wip = .{};
+    defer attrs.deinit(c.b);
+    const return_shape = try shape(c, f.return_type, n, null);
+    var regs: Registers = .{};
+    var args: std.ArrayList(B.Type) = .empty;
+    defer args.deinit(c.tree.comp.gpa);
+    const result: B.Type = switch (return_shape.kind) {
+        .scalar => blk: {
+            if (extension(c, f.return_type)) |attr| try attrs.addRetAttr(attr, c.b);
+            break :blk try c.ty(f.return_type, n);
+        },
+        .memory => blk: {
+            try attrs.addParamAttr(0, .{ .sret = try c.ty(f.return_type, n) }, c.b);
+            try args.append(c.tree.comp.gpa, .ptr);
+            regs.gp = 1;
+            break :blk .void;
+        },
+        .registers => if (return_shape.count == 1) return_shape.lanes[0] else try c.b.structType(.normal, return_shape.lanes[0..return_shape.count]),
+    };
+    for (f.params) |p| {
+        const s = try shape(c, p.qt, n, &regs);
+        switch (s.kind) {
+            .scalar => {
+                if (extension(c, p.qt)) |attr| try attrs.addParamAttr(args.items.len, attr, c.b);
+                try args.append(c.tree.comp.gpa, try c.ty(p.qt, n));
+            },
+            .registers => try args.appendSlice(c.tree.comp.gpa, s.lanes[0..s.count]),
+            .memory => {
+                try attrs.addParamAttr(args.items.len, .{ .byval = try c.ty(p.qt, n) }, c.b);
+                try args.append(c.tree.comp.gpa, .ptr);
+            },
+        }
+    }
+    return .{ .attrs = try attrs.finish(c.b), .ty = try c.b.fnType(result, args.items, if (f.kind == .variadic) .vararg else .normal) };
+}
+
+fn at(c: anytype, ptr: B.Value, offset: usize) Error!B.Value {
+    if (offset == 0) return ptr;
+    return c.w.gep(.normal, .i8, ptr, &.{try c.b.intValue(.i64, offset)}, "");
+}
+
+pub fn copy(c: anytype, n: N, qt: QT, dest: B.Value, src: B.Value) Error!void {
+    if (qt.base(c.tree.comp).qt.@"volatile") return c.fail(n, "unsupported volatile C record copy", .{});
+    const len: usize = @intCast(qt.sizeof(c.tree.comp));
+    if (len > 32) {
+        const alignment = B.Alignment.fromByteUnits(qt.alignof(c.tree.comp));
+        _ = try c.w.callMemMove(dest, alignment, src, alignment, try c.b.intValue(.i64, len), .normal);
+        return;
+    }
+    var pos: usize = 0;
+    while (pos < len) {
+        const remaining = len - pos;
+        const bytes: usize = if (remaining >= 8) 8 else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
+        const v = try c.w.load(.normal, try c.b.intType(@intCast(bytes * 8)), try at(c, src, pos), .fromByteUnits(1), "");
+        _ = try c.w.store(.normal, v, try at(c, dest, pos), .fromByteUnits(1));
+        pos += bytes;
+    }
+}
+
+pub fn spill(c: anytype, n: N, qt: QT, ptr: B.Value) Error!B.Value {
+    const temp = try c.tempSlot(n, qt);
+    try copy(c, n, qt, temp, ptr);
+    return temp;
+}
+
+fn writeLanes(c: anytype, slot: B.Value, values: []const B.Value) Error!void {
+    for (values, 0..) |v, i| _ = try c.w.store(.normal, v, try at(c, slot, i * 8), .fromByteUnits(1));
+}
+
+pub fn parameters(c: anytype, f: Func, n: N) Error!void {
+    const comp = c.tree.comp;
+    var pos: usize = 0;
+    var regs: Registers = .{};
+    if ((try shape(c, f.return_type, n, null)).kind == .memory) {
+        pos = 1;
+        regs.gp = 1;
+    }
+    for (f.params) |p| {
+        const s = try shape(c, p.qt, n, &regs);
+        const width = if (s.kind == .registers) s.count else 1;
+        if (p.node.unpack()) |pn| {
+            if (s.kind == .memory) {
+                try c.bind(pn, c.w.arg(@intCast(pos)));
+            } else {
+                const slot = try c.localSlot(pn, p.qt);
+                if (s.kind == .scalar) {
+                    const v = c.w.arg(@intCast(pos));
+                    const stored = if (p.qt.is(comp, .bool)) try c.w.cast(.zext, v, .i8, "") else v;
+                    _ = try c.w.store(.normal, stored, slot, .fromByteUnits(p.qt.alignof(comp)));
+                } else {
+                    var values: [2]B.Value = undefined;
+                    for (0..width) |i| values[i] = c.w.arg(@intCast(pos + i));
+                    try writeLanes(c, slot, values[0..width]);
+                }
+            }
+        }
+        pos += width;
+    }
+}
+
+pub fn ret(c: anytype, n: N, qt: QT, src: B.Value) Error!void {
+    const s = try shape(c, qt, n, null);
+    switch (s.kind) {
+        .scalar => unreachable,
+        .memory => {
+            try copy(c, n, qt, c.w.arg(0), src);
+            _ = try c.w.retVoid();
+        },
+        .registers => {
+            var vals: [2]B.Value = undefined;
+            for (0..s.count) |i| vals[i] = try c.w.load(.normal, s.lanes[i], try at(c, src, i * 8), .fromByteUnits(1), "");
+            const value = if (s.count == 1) vals[0] else try c.w.buildAggregate(try c.b.structType(.normal, s.lanes[0..s.count]), vals[0..s.count], "");
+            _ = try c.w.ret(value);
+        },
+    }
+}
+
+pub fn call(c: anytype, n: N, node: Tree.Node.Call, f: Func) Error!B.Value {
+    if (node.args.len < f.params.len or (f.kind != .variadic and node.args.len != f.params.len))
+        return c.fail(n, "unsupported C call argument count", .{});
+    const sig = try signature(c, f, n);
+    const comp = c.tree.comp;
+    const rs = try shape(c, f.return_type, n, null);
+    const slot = if (rs.kind != .scalar) try c.tempSlot(n, f.return_type) else .none;
+    var args: std.ArrayList(B.Value) = .empty;
+    defer args.deinit(comp.gpa);
+    var regs: Registers = .{};
+    if (rs.kind == .memory) {
+        try args.append(comp.gpa, slot);
+        regs.gp = 1;
+    }
+    const callee = try Expr.value(c, node.callee);
+    for (node.args, 0..) |arg, i| {
+        const qt = if (i < f.params.len) f.params[i].qt else arg.qt(c.tree);
+        if (i >= f.params.len and qt.getRecord(comp) != null)
+            return c.fail(arg, "unsupported anonymous aggregate in variadic C call", .{});
+        const s = try shape(c, qt, arg, &regs);
+        const val = try Expr.value(c, arg);
+        switch (s.kind) {
+            .scalar => {
+                if (val.typeOfWip(c.w) != try c.ty(qt, arg)) return c.fail(arg, "unsupported C ABI argument conversion", .{});
+                try args.append(comp.gpa, val);
+            },
+            .memory => try args.append(comp.gpa, val),
+            .registers => for (0..s.count) |j| try args.append(comp.gpa, try c.w.load(.normal, s.lanes[j], try at(c, val, j * 8), .fromByteUnits(1), "")),
+        }
+    }
+    const result = try c.w.call(.normal, .ccc, sig.attrs, sig.ty, callee, args.items, "");
+    if (rs.kind == .scalar) return if (sig.ty.functionReturn(c.b) == .void) .none else result;
+    if (rs.kind == .registers) {
+        var vals: [2]B.Value = undefined;
+        for (0..rs.count) |i| vals[i] = if (rs.count == 1) result else try c.w.extractValue(result, &.{@intCast(i)}, "");
+        try writeLanes(c, slot, vals[0..rs.count]);
+    }
+    return slot;
+}
+
+pub fn memberAddress(c: anytype, n: N, a: Tree.Node.MemberAccess, through_ptr: bool) Error!B.Value {
+    const comp = c.tree.comp;
+    const base = a.base.qt(c.tree);
+    const qt = if (through_ptr) base.childType(comp) else base;
+    _ = try recordType(c, qt, n);
+    const r = qt.getRecord(comp).?;
+    const ptr = if (through_ptr) try Expr.value(c, a.base) else if (c.tree.isLval(a.base)) try Expr.address(c, a.base) else try Expr.value(c, a.base);
+    if (c.options.sanitize_undefined) {
+        var origin = a.base;
+        while (origin.get(c.tree) == .paren_expr) origin = origin.get(c.tree).paren_expr.operand;
+        const checked_type: ?QT = if (through_ptr)
+            qt
+        else switch (origin.get(c.tree)) {
+            .deref_expr => |un| un.operand.qt(c.tree).childType(comp),
+            else => null,
+        };
+        if (checked_type) |ct| if (!ct.base(comp).qt.@"volatile")
+            try Sanitize.pointerAccess(c, n, ct, ptr, .member_access);
+    }
+    return at(c, ptr, @intCast(r.fields[a.member_index].layout.offset_bits / 8));
+}
+
+pub fn builtin(c: anytype, n: N, b: Tree.Node.BuiltinCall) Error!B.Value {
+    const name = c.tree.tokSlice(b.builtin_tok);
+    if (std.mem.eql(u8, name, "__builtin_va_arg")) {
+        if (b.args.len != 1) return c.fail(n, "invalid C va_arg operands", .{});
+        const ty = try c.ty(b.qt, n);
+        if ((!ty.isInteger(c.b) or ty.scalarBits(c.b) < 32 or ty.scalarBits(c.b) > 64) and !ty.isPointer(c.b) and ty != .double)
+            return c.fail(n, "unsupported C va_arg result type", .{});
+        return c.w.vaArg(try Expr.value(c, b.args[0]), ty, "");
+    }
+    const intr: B.Intrinsic = if (std.mem.eql(u8, name, "__builtin_va_start")) .va_start else if (std.mem.eql(u8, name, "__builtin_va_end")) .va_end else if (std.mem.eql(u8, name, "__builtin_va_copy")) .va_copy else return c.fail(n, "unsupported C builtin '{s}'", .{name});
+    if (b.args.len == 0 or (intr == .va_copy and b.args.len != 2)) return c.fail(n, "invalid C variadic builtin operands", .{});
+    var args: [2]B.Value = .{ try Expr.value(c, b.args[0]), .none };
+    if (intr == .va_copy) args[1] = try Expr.value(c, b.args[1]);
+    _ = try c.w.callIntrinsic(.normal, .none, intr, &.{.ptr}, args[0..if (intr == .va_copy) @as(usize, 2) else 1], "");
+    return .none;
+}
+
+pub fn memberAt(c: anytype, ptr: B.Value, field: TS.Type.Record.Field) Error!B.Value {
+    return at(c, ptr, @intCast(field.layout.offset_bits / 8));
+}
+pub fn literal(c: anytype, n: N, lit: Tree.Node.CompoundLiteral) Error!B.Value {
+    if (lit.thread_local or lit.storage_class != .auto) return c.fail(n, "unsupported compound literal storage", .{});
+    const ptr = try c.localSlot(n, lit.qt);
+    try c.initialize(ptr, lit.qt, lit.initializer);
+    return ptr;
+}

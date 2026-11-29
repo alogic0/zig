@@ -7,6 +7,7 @@ const Node = Tree.Node;
 const QualType = @import("TypeStore.zig").QualType;
 const Compilation = @import("Compilation.zig");
 const Expr = @import("llvm_expr.zig");
+const Abi = @import("llvm_abi.zig");
 const Globals = @import("llvm_globals.zig");
 const Debug = @import("llvm_debug.zig");
 const Aliases = @import("llvm_aliases.zig");
@@ -126,32 +127,20 @@ const Context = struct {
                 .fixed, .static => |len| c.b.arrayType(len, try c.ty(a.elem, n)),
                 else => c.fail(n, "unsupported incomplete or variably sized C array", .{}),
             },
-            .func => |f| blk: {
-                switch (f.cc) {
-                    .default, .cdecl, .sysv_abi => {},
-                    else => return c.fail(n, "unsupported C calling convention {s}", .{@tagName(f.cc)}),
-                }
-                const params = try c.tree.comp.gpa.alloc(Builder.Type, f.params.len);
-                defer c.tree.comp.gpa.free(params);
-                for (f.params, params) |param, *t| t.* = try c.ty(param.qt, n);
-                break :blk c.b.fnType(try c.ty(f.return_type, n), params, switch (f.kind) {
-                    .normal => .normal,
-                    .variadic => .vararg,
-                    .old_style => return c.fail(n, "unsupported old-style C function", .{}),
-                });
-            },
+            .@"struct", .@"union" => Abi.recordType(c, qt, n),
+            .func => |f| (try Abi.signature(c, f, n)).ty,
             else => |t| c.fail(n, "unsupported C object type {s}", .{@tagName(t)}),
         };
     }
 
     fn declareFunction(c: *Context, n: Node.Index) Error!Builder.Function.Index {
         const f = n.get(c.tree).function;
-        const signature = try c.ty(f.qt, n);
+        const signature = try Abi.signature(c, f.qt.base(c.tree.comp).type.func, n);
         const name = try c.b.strtabString(c.tree.tokSlice(f.name_tok));
         const idx = if (c.b.getGlobal(name)) |existing| switch (existing.ptrConst(c.b).kind) {
-            .function => |idx| if (idx.typeOf(c.b) == signature) idx else return c.fail(n, "incompatible C function redeclaration", .{}),
+            .function => |idx| if (idx.typeOf(c.b) == signature.ty) idx else return c.fail(n, "incompatible C function redeclaration", .{}),
             else => return c.fail(n, "C function conflicts with an existing object", .{}),
-        } else try c.b.addFunction(signature, name, .default);
+        } else try c.b.addFunction(signature.ty, name, .default);
         // A later extern declaration inherits internal linkage from a visible static one.
         const g = idx.ptr(c.b).global;
         if (c.prototypes.get(c.tree.tokSlice(f.name_tok))) |decls| {
@@ -161,6 +150,7 @@ const Context = struct {
             }
         }
         try Globals.applySymbolAttrs(c, n, g, f.static or g.ptrConst(c.b).linkage == .internal, f.body != null);
+        idx.setAttributes(signature.attrs, c.b);
         try c.bind(n, idx.toValue(c.b));
         return idx;
     }
@@ -176,26 +166,26 @@ const Context = struct {
         c.enter(try wip.block(0, "entry"));
         if (c.options.debug_lines) try Debug.function(c, n, idx);
         const signature = f.qt.base(c.tree.comp).type.func;
-        for (signature.params, 0..) |p, i| {
-            const pn = p.node.unpack() orelse continue;
-            const slot = try c.localSlot(pn, p.qt);
-            const arg = wip.arg(@intCast(i));
-            const stored = if (p.qt.is(c.tree.comp, .bool)) try wip.cast(.zext, arg, .i8, "") else arg;
-            _ = try wip.store(.normal, stored, slot, .fromByteUnits(p.qt.alignof(c.tree.comp)));
-        }
+        try Abi.parameters(c, signature, n);
         try c.statement(body);
         if (!c.terminated) {
-            if (signature.return_type.base(c.tree.comp).type == .void) {
+            if (idx.typeOf(c.b).functionReturn(c.b) == .void) {
                 _ = try wip.retVoid();
             } else {
-                _ = try wip.ret(try c.b.undefValue(try c.ty(signature.return_type, n)));
+                _ = try wip.ret(try c.b.undefValue(idx.typeOf(c.b).functionReturn(c.b)));
             }
         }
         for (wip.blocks.items) |*bb| bb.incoming = bb.branches;
         try wip.finish();
     }
 
-    fn localSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
+    pub fn localSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
+        const ptr = try c.tempSlot(n, qt);
+        try c.bind(n, ptr);
+        return ptr;
+    }
+
+    pub fn tempSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
         if (c.options.stack_protector_strong and c.containsArray(qt))
             return c.fail(n, "strong stack protection for automatic arrays is unsupported", .{});
         // Hoist the storage to entry so a goto can bypass its initialization
@@ -206,7 +196,6 @@ const Context = struct {
         const ptr = try c.w.alloca(.normal, try c.ty(qt, n), .none, .fromByteUnits(alignment), .default, "");
         c.w.cursor = saved;
         if (saved.block == .entry) c.w.cursor.instruction += 1;
-        try c.bind(n, ptr);
         return ptr;
     }
 
@@ -285,10 +274,12 @@ const Context = struct {
                         const val = try Expr.value(c, expr);
                         if (ret.return_qt.base(c.tree.comp).type == .void) {
                             _ = try c.w.retVoid();
+                        } else if (ret.return_qt.getRecord(c.tree.comp) != null) {
+                            try Abi.ret(c, n, ret.return_qt, val);
                         } else _ = try c.w.ret(val);
                     },
                     .implicit => |is_main| {
-                        const t = try c.ty(ret.return_qt, n);
+                        const t = c.w.function.typeOf(c.b).functionReturn(c.b);
                         if (t == .void) {
                             _ = try c.w.retVoid();
                         } else _ = try c.w.ret(if (is_main) try c.b.zeroInitValue(t) else try c.b.undefValue(t));
@@ -355,11 +346,20 @@ const Context = struct {
         }
     }
 
-    fn initialize(c: *Context, slot: Builder.Value, qt: QualType, n: Node.Index) Error!void {
+    pub fn initialize(c: *Context, slot: Builder.Value, qt: QualType, n: Node.Index) Error!void {
         const comp = c.tree.comp;
         const node = n.get(c.tree);
         const access: Builder.MemoryAccessKind = if (qt.base(comp).qt.@"volatile") .@"volatile" else .normal;
         const alignment = Builder.Alignment.fromByteUnits(qt.alignof(comp));
+        if (qt.getRecord(comp)) |r| {
+            if (node == .struct_init_expr) {
+                if (r.fields.len != node.struct_init_expr.items.len) return c.fail(n, "invalid C struct initializer", .{});
+                for (r.fields, node.struct_init_expr.items) |field, item| try c.initialize(try Abi.memberAt(c, slot, field), field.qt, item);
+            } else if (node == .default_init_expr) {
+                for (r.fields) |field| try c.initialize(try Abi.memberAt(c, slot, field), field.qt, n);
+            } else try Abi.copy(c, n, qt, slot, try Expr.value(c, n));
+            return;
+        }
         if (node == .array_init_expr) {
             const array = qt.get(comp, .array) orelse return c.unsupported(n);
             const elem_ty = try c.ty(array.elem, n);

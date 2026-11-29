@@ -10080,8 +10080,9 @@ fn callExpr(p: *Parser, lhs: Result) Error!Result {
 
         if (arg_count >= typed_params_len) {
             if (call_expr.shouldPromoteVarArg(arg_count)) switch (arg.qt.base(p.comp).type) {
-                .int => |int_ty| if (int_ty == .int) try arg.castToInt(p, arg.qt.promoteInt(p.comp), param_tok),
-                .float => |float_ty| if (float_ty == .double) try arg.castToFloat(p, .double),
+                .bool, .int, .@"enum", .bit_int => try arg.usualUnaryConversion(p, param_tok),
+                .float => |float_ty| if (float_ty == .float or
+                    (float_ty == .fp16 and !p.comp.langopts.use_native_half_type)) try arg.castToFloat(p, .double),
                 else => {},
             };
 
