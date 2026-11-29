@@ -7749,6 +7749,28 @@ fn buildOutputFromZig(
     };
     defer sub_compilation.destroy();
 
+    if (misc_task_tag == .compiler_rt and output_mode == .Lib and comp.config.c_tools != null and
+        config.zllvm_provider == null and comp.getTarget().cpu.arch == .x86_64 and
+        comp.getTarget().os.tag == .linux and comp.getTarget().abi == .gnu)
+    {
+        var identity = sub_compilation.cache_parent.obtain();
+        defer identity.deinit();
+        try addNonIncrementalStuffToCacheManifest(sub_compilation, &identity);
+        // This variant contains only Zig sources discovered during compilation.
+        if (identity.files.count() == 0) {
+            const packaged = @import("prebuilt_c_runtime.zig").load(sub_compilation, identity.hash.peek(), arena) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |e| return e,
+                else => null,
+            };
+            if (packaged) |crt_file| {
+                assert(out.* == null);
+                out.* = crt_file;
+                if (comp.verbose_link) std.debug.print("zig: using installed compiler runtime {f}\n", .{crt_file.full_object_path});
+                return comp.queuePrelinkTaskMode(crt_file.full_object_path, false, &config);
+            }
+        }
+    }
+
     try comp.updateSubCompilation(sub_compilation, misc_task_tag, prog_node);
 
     const crt_file = try sub_compilation.toCrtFile();
