@@ -271,11 +271,13 @@ fn checkIncludeSearch(c: Case) !void {
 fn checkSysVAbi(c: Case, clang: []const u8, mode: []const u8) !void {
     inline for (.{ "abi-main.c", "abi-callers.c", "abi-callees.c", "abi-sysv.h" }) |name|
         try c.write(name, @embedFile("abi/" ++ name));
-    const plain = std.mem.eql(u8, mode, "default");
+    const register_pair_only = std.mem.eql(u8, mode, "default-registers");
+    const plain = register_pair_only or std.mem.eql(u8, mode, "default");
     var flags: std.ArrayList([]const u8) = .empty;
     try flags.append(c.arena, "-c");
     if (plain) {
         try flags.append(c.arena, "-DSDK_C_DEFAULT_ABI");
+        if (register_pair_only) try flags.append(c.arena, "-DSDK_C_REGISTER_PAIR_ONLY");
     } else {
         if (!std.mem.eql(u8, mode, "-O0") and !std.mem.eql(u8, mode, "-O3") and !std.mem.eql(u8, mode, "-Os"))
             return error.UnrecognizedAbiMode;
