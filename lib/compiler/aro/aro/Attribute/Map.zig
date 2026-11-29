@@ -294,7 +294,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .format => {
             const values = map.extra.items[repr.data..][0..4];
             res.tok = values[0];
-            res.args = .{ .format = .{ .archetype = @fromBackingInt(values[1]), .string_index = values[2], .first_to_check = values[3] } };
+            res.args = .{ .format = .{ .archetype = @fromBackingInt(@intCast(values[1])), .string_index = values[2], .first_to_check = values[3] } };
         },
         inline .section, .alias => |tag| {
             res.tok = map.extra.items[repr.data];
