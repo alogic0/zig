@@ -5503,6 +5503,10 @@ fn compileAroObject(
     };
     if (comp.config.lto != .none or mod.fuzz or mod.sanitize_thread or comp.config.san_cov_trace_pc_guard)
         return comp.failCObj(c_object, "unsupported instrumentation or LTO for the direct C frontend", .{});
+    if (comp.function_sections or comp.data_sections)
+        return comp.failCObj(c_object, "per-definition sections are unsupported by the direct C frontend", .{});
+    if (!mod.red_zone or mod.omit_frame_pointer or mod.patchable_function_entry != 0 or mod.code_model != .default)
+        return comp.failCObj(c_object, "unsupported x86-64 code generation options for direct C emission", .{});
     if (comp.disable_c_depfile)
         return comp.failCObj(c_object, "caller-managed dependency output is unsupported by the direct C frontend", .{});
 

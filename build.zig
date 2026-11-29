@@ -244,7 +244,9 @@ pub fn build(b: *std.Build) !void {
 
     test_step.dependOn(&exe.step);
 
-    if (b.option(bool, "zllvm-c-frontend", "Install the SDK's direct Aro to LLVM IR frontend") orelse false) {
+    const c_provider = b.option(std.Build.LazyPath, "zllvm-c-provider", "Install this C object emitter and its Aro frontend beside the driver");
+    const c_frontend = b.option(bool, "zllvm-c-frontend", "Install the SDK's direct Aro to LLVM IR frontend") orelse false;
+    if (c_provider != null or c_frontend) {
         const frontend = b.addExecutable(.{
             .name = "aro-llvm",
             .root_module = b.createModule(.{
@@ -262,6 +264,10 @@ pub fn build(b: *std.Build) !void {
             .dest_dir = if (flat) .{ .override = .prefix } else .default,
         });
         b.getInstallStep().dependOn(&install_frontend.step);
+        if (c_provider) |provider| {
+            const install_provider = b.addInstallFileWithDir(provider, if (flat) .prefix else .bin, "z_llvm");
+            b.getInstallStep().dependOn(&install_provider.step);
+        }
     }
 
     const exe_options = b.addOptions();
