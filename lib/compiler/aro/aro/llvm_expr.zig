@@ -448,6 +448,13 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .string_literal_expr => return address(c, n),
         .builtin_call_expr => |b| {
             const name = c.tree.tokSlice(b.builtin_tok);
+            if (std.mem.eql(u8, name, "__builtin_expect")) {
+                if (b.args.len != 2 or !constantCondition(c.tree, b.args[1]))
+                    return c.fail(n, "__builtin_expect requires a constant expectation on the direct C route", .{});
+                // The expectation is a prediction hint. The returned value
+                // is its first argument, evaluated exactly once.
+                return value(c, b.args[0]);
+            }
             if (std.mem.eql(u8, name, "__builtin_inf") or std.mem.eql(u8, name, "__builtin_inff") or
                 std.mem.eql(u8, name, "__builtin_nan") or std.mem.eql(u8, name, "__builtin_nanf") or
                 std.mem.eql(u8, name, "__builtin_offsetof") or std.mem.eql(u8, name, "__builtin_bitoffsetof"))
