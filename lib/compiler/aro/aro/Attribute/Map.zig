@@ -38,6 +38,8 @@ const Repr = struct {
         visibility_protected,
         noreturn,
         @"noinline",
+        returns_twice,
+        format_arg,
         cleanup,
         always_inline,
         gnu_inline,
@@ -99,6 +101,7 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
         .fallthrough,
         .noreturn,
         .@"noinline",
+        .returns_twice,
         .always_inline,
         .gnu_inline,
         .weak,
@@ -200,6 +203,11 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
             repr.data = @intCast(map.extra.items.len);
             try map.extra.appendSlice(gpa, &.{ attribute.tok, args.position_1, args.position_2 orelse 0 });
         },
+        .format_arg => |position| {
+            repr.tag = .format_arg;
+            repr.data = @intCast(map.extra.items.len);
+            try map.extra.appendSlice(gpa, &.{ attribute.tok, position });
+        },
         .format => |format| {
             repr.tag = .format;
             repr.data = @intCast(map.extra.items.len);
@@ -242,6 +250,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .fallthrough,
         .noreturn,
         .@"noinline",
+        .returns_twice,
         .always_inline,
         .gnu_inline,
         .weak,
@@ -323,6 +332,10 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
             const args = map.extra.items[repr.data..][0..3];
             res.tok = args[0];
             res.args = .{ .alloc_size = .{ .position_1 = args[1], .position_2 = if (args[2] != 0) args[2] else null } };
+        },
+        .format_arg => {
+            res.tok = map.extra.items[repr.data];
+            res.args = .{ .format_arg = map.extra.items[repr.data + 1] };
         },
         .format => {
             const values = map.extra.items[repr.data..][0..4];

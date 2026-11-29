@@ -448,13 +448,36 @@ pub fn applyDeclAttrsExtra(
                     // can distinguish this GNU aliasing contract.
                     try wip.add(.may_alias);
                 },
-                .@"noinline" => {
+                .@"noinline", .returns_twice => {
                     if (!p.comp.strict_object_attributes) {
                         try wip.err(.unimplemented, .{attr});
                         continue;
                     }
                     if (try wip.checkTarget(&.{.function}) or try wip.argCount(0)) continue;
-                    try wip.add(.@"noinline");
+                    try wip.add(if (gnu_attr == .returns_twice) .returns_twice else .@"noinline");
+                },
+                .format_arg => {
+                    if (!p.comp.strict_object_attributes) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{.function}) or try wip.argCount(1)) continue;
+                    const position = (try wip.arg(u32)) orelse continue;
+                    const func = wip.current.qt.getFunc(p.comp).?;
+                    if (position == 0 or position > func.params.len) {
+                        try wip.errTok(attr.args(wip)[0].node.tok(&p.tree), .param_out_of_bounds, .{ attr, 1 });
+                        continue;
+                    }
+                    const in = func.params[position - 1].qt;
+                    const out = func.return_type;
+                    if (!in.isPointer(p.comp) or !out.isPointer(p.comp) or
+                        in.childType(p.comp).get(p.comp, .int) != .char or
+                        out.childType(p.comp).get(p.comp, .int) != .char)
+                    {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    try wip.add(.{ .format_arg = position });
                 },
                 .leaf, .nothrow, .malloc, .pure => {
                     if (!p.comp.strict_object_attributes) {
@@ -693,6 +716,8 @@ fn inherit(wip: *Wip, p: *Parser, decl: Tree.Node.Index) !void {
             .visibility,
             .noreturn,
             .@"noinline",
+            .returns_twice,
+            .format_arg,
             .cleanup,
             .always_inline,
             .gnu_inline,

@@ -427,7 +427,8 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, original: Func) Error!B.Valu
             .registers => for (0..s.count) |j| try args.append(comp.gpa, try c.w.load(.normal, s.lanes[j], try at(c, val, laneOffset(s.lanes[j], j)), .fromByteUnits(1), "")),
         }
     }
-    const result = try c.w.call(.normal, .ccc, sig.attrs, sig.ty, callee, args.items, "");
+    const attrs = try callAttributes(c.b, callee, sig.attrs);
+    const result = try c.w.call(.normal, .ccc, attrs, sig.ty, callee, args.items, "");
     if (rs.kind == .scalar) return if (sig.ty.functionReturn(c.b) == .void) .none else result;
     if (rs.kind == .registers) {
         var vals: [2]B.Value = undefined;
@@ -435,6 +436,26 @@ pub fn call(c: anytype, n: N, node: Tree.Node.Call, original: Func) Error!B.Valu
         try writeLanes(c, slot, vals[0..rs.count]);
     }
     return slot;
+}
+
+fn callAttributes(builder: *B, callee: B.Value, signature_attrs: B.FunctionAttributes) !B.FunctionAttributes {
+    const constant = callee.toConst() orelse return signature_attrs;
+    const global = switch (constant.unwrap()) {
+        .global => |global| global,
+        .constant => return signature_attrs,
+    };
+    const func = switch (global.ptrConst(builder).kind) {
+        .function => |func| func,
+        else => return signature_attrs,
+    };
+    for (func.getAttributes(builder).func(builder).slice(builder)) |attr| {
+        if (attr.getKind(builder) != .returns_twice) continue;
+        var attrs = try signature_attrs.toWip(builder);
+        defer attrs.deinit(builder);
+        try attrs.addFnAttr(.returns_twice, builder);
+        return attrs.finish(builder);
+    }
+    return signature_attrs;
 }
 
 pub fn memberAddress(c: anytype, n: N, a: Tree.Node.MemberAccess, through_ptr: bool) Error!B.Value {
