@@ -456,3 +456,26 @@ test "C x87 call boundary diagnoses unsupported long double register convention"
     try std.testing.expect(std.mem.find(u8, diagnostics.written(), "unsupported x87 long double") != null);
     try std.testing.expectEqualStrings("", ir.written());
 }
+
+test "dynamic C rounding is preserved in scalar operations and conversions" {
+    const source =
+        \\double sum(double a,double b) { return a+b; }
+        \\int less(double x,double y) { return x<y; }
+        \\int different(double x,double y) { return x!=y; }
+        \\float narrow(double x) { return (float)x; }
+        \\double increment(double *x) { return ++*x; }
+        \\long truncate_to_long(double x) { return (long)x; }
+    ;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(source, &diagnostics.writer, &ir.writer, .{ .strict_fp = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{
+        "@llvm.experimental.constrained.fadd.f64(",       "@llvm.experimental.constrained.fcmps.f64(",
+        "@llvm.experimental.constrained.fcmp.f64(",       "@llvm.experimental.constrained.fptrunc.f32.f64(",
+        "@llvm.experimental.constrained.fptosi.i64.f64(", "metadata !\"round.dynamic\"",
+        "strictfp",
+    }) |fragment| try std.testing.expect(std.mem.indexOf(u8, ir.written(), fragment) != null);
+}

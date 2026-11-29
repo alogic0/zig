@@ -3,6 +3,7 @@
 //! the same lvalue without repeating its side effects.
 const std = @import("std");
 const B = std.zig.llvm.Builder;
+const Float = @import("llvm_float.zig");
 const Tree = @import("Tree.zig");
 const N = Tree.Node.Index;
 
@@ -176,7 +177,7 @@ pub fn truth(c: anytype, n: N) Error!B.Value {
     if (ty == .i1) return val;
     const zero = try c.b.zeroInitValue(ty);
     if (ty.isInteger(c.b) or ty.isPointer(c.b)) return c.w.icmp(.ne, val, zero, "");
-    if (ty.isFloatingPoint()) return c.w.fcmp(.normal, .une, val, zero, "");
+    if (ty.isFloatingPoint()) return Float.compare(c, n, .une, val, zero);
     return c.fail(n, "unsupported C condition type", .{});
 }
 
@@ -262,10 +263,10 @@ fn arith(c: anytype, n: N, bin: Tree.Node.Binary) Error!B.Value {
                     .div_expr => .fdiv,
                     else => return c.fail(n, "unsupported floating-point operation '{s}'", .{@tagName(tag)}),
                 };
-                return c.w.bin(op, lhs, rhs, "");
+                return Float.binary(c, n, op, lhs, rhs);
             },
         };
-        return intCast(c, try c.w.fcmp(.normal, cmp, lhs, rhs, ""), result_ty, .unsigned);
+        return intCast(c, try Float.compare(c, n, cmp, lhs, rhs), result_ty, .unsigned);
     }
     const is_ptr = lhs_ty.isPointer(c.b);
     if (!is_ptr and !lhs_ty.isInteger(c.b)) return c.fail(n, "unsupported operands in '{s}'", .{@tagName(tag)});
@@ -325,7 +326,7 @@ fn increment(c: anytype, n: N, un: Tree.Node.Unary, decrement: bool, post: bool)
             break :result try ptrOffset(c, n, old, p.child, try c.b.intValue(.i32, 1), .int, decrement);
         if (ty.isFloatingPoint()) {
             const one = try c.b.fpValue(ty, 1.0);
-            break :result try c.w.bin(if (decrement) .fsub else .fadd, old, one, "");
+            break :result try Float.binary(c, n, if (decrement) .fsub else .fadd, old, one);
         }
         if (!ty.isInteger(c.b)) return c.fail(n, "unsupported C increment or decrement", .{});
         if (un.qt.is(c.tree.comp, .bool)) {
@@ -399,11 +400,17 @@ pub fn value(c: anytype, n: N) Error!B.Value {
                     if (v.typeOfWip(c.w) != ty) return c.fail(n, "unsupported C bitcast", .{});
                     return v;
                 },
-                .float_cast => return c.w.conv(.unneeded, try value(c, operand), try c.ty(cast.qt, n), ""),
-                .int_to_float, .bool_to_float => return c.w.cast(if (signedness(source, c.tree.comp) == .signed) .sitofp else .uitofp, try value(c, operand), try c.ty(cast.qt, n), ""),
+                .float_cast => {
+                    const v = try value(c, operand);
+                    const src = v.typeOfWip(c.w);
+                    const dest = try c.ty(cast.qt, n);
+                    if (src == dest) return v;
+                    return Float.cast(c, n, if (src.scalarBits(c.b) > dest.scalarBits(c.b)) .fptrunc else .fpext, v, dest);
+                },
+                .int_to_float, .bool_to_float => return Float.cast(c, n, if (signedness(source, c.tree.comp) == .signed) .sitofp else .uitofp, try value(c, operand), try c.ty(cast.qt, n)),
                 .float_to_int => {
                     if (c.options.sanitize_undefined) return c.fail(n, "unsupported sanitized C floating-to-integer cast", .{});
-                    return c.w.cast(if (signedness(cast.qt, c.tree.comp) == .signed) .fptosi else .fptoui, try value(c, operand), try c.ty(cast.qt, n), "");
+                    return Float.cast(c, n, if (signedness(cast.qt, c.tree.comp) == .signed) .fptosi else .fptoui, try value(c, operand), try c.ty(cast.qt, n));
                 },
                 else => return c.fail(n, "unsupported C cast '{s}'", .{@tagName(cast.kind)}),
             }

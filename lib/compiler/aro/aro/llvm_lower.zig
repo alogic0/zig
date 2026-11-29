@@ -195,8 +195,10 @@ const Context = struct {
     }
 
     pub fn ty(c: *Context, qt: QualType, n: Node.Index) Error!Builder.Type {
-        if (c.options.strict_fp and qt.is(c.tree.comp, .float))
-            return c.fail(n, "direct C lowering cannot honor the requested floating-point environment", .{});
+        if (c.options.strict_fp) if (qt.get(c.tree.comp, .float)) |f| switch (f.bits(c.tree.comp)) {
+            32, 64 => {},
+            else => return c.fail(n, "unsupported floating-point width in the requested rounding environment", .{}),
+        };
         return switch (qt.base(c.tree.comp).type) {
             .void => .void,
             .bool => .i1,
@@ -249,10 +251,11 @@ const Context = struct {
             }
         }
         try Globals.applySymbolAttrs(c, n, g, f.static or g.ptrConst(c.b).linkage == .internal, f.body != null);
-        if (no_return) {
+        if (no_return or c.options.strict_fp) {
             var attrs = try signature.attrs.toWip(c.b);
             defer attrs.deinit(c.b);
-            try attrs.addFnAttr(.noreturn, c.b);
+            if (no_return) try attrs.addFnAttr(.noreturn, c.b);
+            if (c.options.strict_fp) try attrs.addFnAttr(.strictfp, c.b);
             idx.setAttributes(try attrs.finish(c.b), c.b);
         } else idx.setAttributes(signature.attrs, c.b);
         try c.bind(n, idx.toValue(c.b));
