@@ -107,7 +107,7 @@ pub fn applySymbolAttrs(c: anytype, n: Node, g: Builder.Global.Index, internal: 
             // These declarations promise optimization opportunities or give
             // format diagnostics. They do not alter a C call's ABI.
             .leaf, .nothrow, .malloc, .format, .pure, .alloc_align, .alloc_size => {},
-            .@"const", .noreturn, .@"noinline" => if (g.ptrConst(c.b).kind != .function)
+            .@"const", .noreturn, .@"noinline" => if (!n.qt(c.tree).is(c.tree.comp, .func))
                 return c.fail(n, "C function attribute applies to an object", .{}),
             .asm_label => return c.fail(n, "unsupported asm label in C object declaration", .{}),
             else => return c.fail(n, "unsupported C declaration attribute '{s}'", .{@tagName(attr.args)}),
