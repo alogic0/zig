@@ -182,7 +182,7 @@ fn checkDefaults(c: Case, month: []const u8, clang: []const u8, reference: []con
         try c.contains(info.stdout, "DW_TAG_subprogram");
         try c.contains(info.stdout, "__month_to_secs");
         const lines = try c.run(try c.arena.print("{s}-lines", .{obj}), &.{ "/usr/bin/readelf", "--debug-dump=decodedline", obj }, true);
-        var covered = [_]bool{false} ** 3;
+        var covered: [3]bool = @splat(false);
         var rows = std.mem.tokenizeScalar(u8, lines.stdout, '\n');
         while (rows.next()) |row| {
             var cols = std.mem.tokenizeAny(u8, row, " \t");
