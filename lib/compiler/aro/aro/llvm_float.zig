@@ -63,8 +63,9 @@ pub fn compare(c: anytype, n: N, pred: B.FloatCondition, lhs: B.Value, rhs: B.Va
 pub fn cast(c: anytype, n: N, tag: B.Function.Instruction.Tag, value: B.Value, dest: B.Type) Error!B.Value {
     if (!c.options.strict_fp) return c.w.cast(tag, value, dest, "");
     const src = value.typeOfWip(c.w);
-    const signed_int_to_extended = tag == .sitofp and src == .i32 and dest == .x86_fp80;
-    if ((src == .x86_fp80 or dest == .x86_fp80) and tag != .fpext and tag != .fptrunc and !signed_int_to_extended)
+    const signed_int_to_extended = tag == .sitofp and (src == .i32 or src == .i64) and dest == .x86_fp80;
+    const extended_to_signed_int = tag == .fptosi and src == .x86_fp80 and (dest == .i32 or dest == .i64);
+    if ((src == .x86_fp80 or dest == .x86_fp80) and tag != .fpext and tag != .fptrunc and !signed_int_to_extended and !extended_to_signed_int)
         return c.fail(n, "unsupported constrained conversion between long double and an integer", .{});
     var buf: [16]u8 = undefined;
     const overload = std.fmt.bufPrint(&buf, "{s}.{s}", .{ try suffix(c, n, dest), try suffix(c, n, src) }) catch unreachable;
