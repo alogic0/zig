@@ -675,8 +675,9 @@ test "C x87 quiet and signaling comparisons and rounded conversions use their ty
         \\long double widen_d(double x){return x;}
         \\float narrow(long double x){return x;}
         \\double narrow_d(long double x){return x;}
+        \\long double signed_word(int x){return x;}
     , &diagnostics.writer, &ir.writer, .{ .strict_fp = true });
     try std.testing.expectEqualStrings("", diagnostics.written());
-    for ([_][]const u8{ "constrained.fcmp.f80", "constrained.fcmps.f80", "constrained.fpext.f80.f32", "constrained.fpext.f80.f64", "constrained.fptrunc.f32.f80", "constrained.fptrunc.f64.f80" }) |needle|
+    for ([_][]const u8{ "constrained.fcmp.f80", "constrained.fcmps.f80", "constrained.fpext.f80.f32", "constrained.fpext.f80.f64", "constrained.fptrunc.f32.f80", "constrained.fptrunc.f64.f80", "constrained.sitofp.f80.i32" }) |needle|
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
 }
