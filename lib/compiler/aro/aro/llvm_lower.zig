@@ -62,6 +62,19 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
         if (c.canDeferInline(n))
             try c.inline_definitions.put(tree.comp.gpa, tree.tokSlice(n.get(tree).function.name_tok), n);
     }
+    for (tree.root_decls.items) |n| {
+        const a = switch (n.get(tree)) {
+            .global_asm => |asm_node| asm_node,
+            else => continue,
+        };
+        const literal = tree.value_map.get(a.asm_str) orelse return c.fail(n, "invalid file-scope assembly string", .{});
+        if (!literal.is(.bytes, tree.comp)) return c.fail(n, "expected a byte string for file-scope assembly", .{});
+        const bytes = literal.toBytes(tree.comp);
+        if (bytes.len == 0 or bytes[bytes.len - 1] != 0 or std.mem.findScalar(u8, bytes[0 .. bytes.len - 1], 0) != null)
+            return c.fail(n, "embedded NUL in file-scope assembly", .{});
+        try builder.module_asm.appendSlice(builder.gpa, bytes[0 .. bytes.len - 1]);
+        try builder.module_asm.append(builder.gpa, 10);
+    }
     try Aliases.declare(&c);
     for (tree.root_decls.items) |n| {
         // An alias refers to its target by assembler spelling, without a C
@@ -72,7 +85,7 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
         };
         if (try Aliases.bindDeclaration(&c, n)) continue;
         switch (n.get(tree)) {
-            .empty_decl, .static_assert, .typedef, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
+            .global_asm, .empty_decl, .static_assert, .typedef, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
             .variable => try Globals.variable(&c, n, false),
             .function => |f| if (f.body) |body| {
                 if (!c.canDeferInline(n)) try c.functionBody(n, body);
@@ -198,7 +211,15 @@ const Context = struct {
 
     fn declareFunction(c: *Context, n: Node.Index) Error!Builder.Function.Index {
         const f = n.get(c.tree).function;
-        const signature = try Abi.signature(c, f.qt.base(c.tree.comp).type.func, n);
+        var func = f.qt.base(c.tree.comp).type.func;
+        // An unprototyped declaration may be used as a function address. C
+        // calls still validate the original type at the call expression.
+        if (f.body == null and func.kind == .old_style and func.params.len == 0) {
+            if (f.definition) |def| {
+                func = def.get(c.tree).function.qt.base(c.tree.comp).type.func;
+            } else func.kind = .variadic;
+        }
+        const signature = try Abi.signature(c, func, n);
         const name = try c.b.strtabString(c.tree.tokSlice(f.name_tok));
         const idx = if (c.b.getGlobal(name)) |existing| switch (existing.ptrConst(c.b).kind) {
             .function => |idx| if (idx.typeOf(c.b) == signature.ty) idx else return c.fail(n, "incompatible C function redeclaration", .{}),

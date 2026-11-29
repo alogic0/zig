@@ -56,6 +56,7 @@ const Repr = struct {
         unsequenced,
         reproducible,
         unused,
+        used,
     };
 };
 
@@ -102,6 +103,7 @@ pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
         .unsequenced,
         .reproducible,
         .unused,
+        .used,
         => |_, tag| repr.tag = @field(Repr.Tag, @tagName(tag)),
         .alignment => |opt_value| if (opt_value) |value| {
             repr.tag = .alignment;
@@ -242,6 +244,7 @@ pub fn get(map: *const Map, ref: Ref) Attribute {
         .unsequenced,
         .reproducible,
         .unused,
+        .used,
         => |tag| res.args = @field(Attribute.Args, @tagName(tag)),
         .alignment_null => res.args = .{ .alignment = null },
         .alignment => {

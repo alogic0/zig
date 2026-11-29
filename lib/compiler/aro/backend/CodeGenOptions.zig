@@ -2,6 +2,8 @@ const std = @import("std");
 
 /// The LLVM object frontend can preserve GNU symbol aliases in its output.
 emit_llvm_aliases: bool = false,
+/// Retain used attributes for checking by the direct C object emitter.
+emit_llvm_used: bool = false,
 /// place uninitialized global variables in a common block
 common: bool,
 /// Place each function into its own section in the output file if the target supports arbitrary sections

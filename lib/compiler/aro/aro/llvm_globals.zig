@@ -70,6 +70,9 @@ pub fn applySymbolAttrs(c: anytype, n: Node, g: Builder.Global.Index, internal: 
                 return c.fail(n, "unexpected C alias attribute on a definition", .{}),
             .alignment => if (g.ptrConst(c.b).kind != .variable)
                 return c.fail(n, "unsupported C function alignment", .{}),
+            // Opaque module assembly conservatively roots every IR definition.
+            .used => if (c.b.module_asm.items.len == 0)
+                return c.fail(n, "unsupported C declaration attribute used", .{}),
             .internal_linkage, .unused, .deprecated, .unavailable, .warn_unused_result => {},
             // These declarations promise optimization opportunities or give
             // format diagnostics. They do not alter a C call's ABI.

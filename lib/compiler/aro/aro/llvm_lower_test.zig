@@ -24,6 +24,7 @@ fn emitWithOptions(source: []const u8, diagnostics: *std.Io.Writer, output: *std
     defer comp.deinit();
     comp.strict_object_attributes = true;
     comp.code_gen_options.emit_llvm_aliases = true;
+    comp.code_gen_options.emit_llvm_used = true;
     const file = try comp.addSourceFromBuffer("case.c", source);
     var pp = try Preprocessor.init(&comp, .{ .base_file = file.id });
     defer pp.deinit();
@@ -337,4 +338,24 @@ test "C GNU header attributes keep noreturn after redeclaration and accept const
     try std.testing.expectEqualStrings("", diagnostics.written());
     for ([_][]const u8{ "@stop(i32", "noreturn", "@bit_count(i32", "define i32 @answer(" }) |needle|
         try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+}
+
+test "file-scope assembly preserves declaration order and an explicitly used static inline" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\static inline int retained(void) __attribute__((used));
+        \\static inline int retained(void) { return 11; }
+        \\static inline int unreferenced(void) { return 17; }
+        \\__asm__(".text\nfirst: jmp retained");
+        \\__asm__("second: jmp unreferenced");
+    , &diagnostics.writer, &ir.writer);
+    const text = ir.written();
+    const first = std.mem.find(u8, text, "module asm \"first: jmp retained\"") orelse return error.TestUnexpectedResult;
+    const second = std.mem.find(u8, text, "module asm \"second: jmp unreferenced\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first < second);
+    try std.testing.expect(std.mem.find(u8, text, "define internal i32 @retained(") != null);
+    try std.testing.expect(std.mem.find(u8, text, "define internal i32 @unreferenced(") == null);
 }

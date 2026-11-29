@@ -529,6 +529,19 @@ pub fn applyDeclAttrsExtra(
                 .always_inline => try wip.applyAlwaysInline(),
                 .gnu_inline => try wip.applyGnuInline(),
                 .section => try wip.applySection(),
+                .used => {
+                    if (!p.comp.code_gen_options.emit_llvm_used) {
+                        try wip.err(.unimplemented, .{attr});
+                        continue;
+                    }
+                    if (try wip.checkTarget(&.{ .function, .variable })) continue;
+                    if (try wip.argCount(0)) continue;
+                    if (wip.current.node() == .variable and p.func.qt != null) {
+                        try wip.err(.{ .fmt = "{at} requires a file-scope declaration", .kind = .@"error" }, .{attr});
+                        continue;
+                    }
+                    try wip.add(.used);
+                },
                 .alias => {
                     if (!p.comp.code_gen_options.emit_llvm_aliases) {
                         try wip.err(.unimplemented, .{attr});
