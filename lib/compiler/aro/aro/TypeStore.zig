@@ -1229,9 +1229,7 @@ pub const QualType = packed struct(u32) {
                     .fixed, .static => |len| len,
                     else => null,
                 };
-                if (a_len != null and b_len != null) {
-                    return a_len.? == b_len.?;
-                }
+                if (a_len != null and b_len != null and a_len.? != b_len.?) return false;
 
                 // Array element qualifiers are ignored.
                 return a_array.elem.eql(b_array.elem, comp);

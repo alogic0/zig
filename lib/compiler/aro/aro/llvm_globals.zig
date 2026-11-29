@@ -7,6 +7,16 @@ const Interner = @import("../backend.zig").Interner;
 const Node = Tree.Node.Index;
 const Error = Compilation.Error;
 
+pub fn canDeferExtern(tree: *const Tree, n: Node) bool {
+    const decl = n.get(tree).variable;
+    if (decl.storage_class != .@"extern" or decl.thread_local) return false;
+    for (tree.attr_map.attrs(n)) |ref| switch (tree.attr_map.get(ref).args) {
+        .visibility, .weak, .alignment, .unused, .deprecated, .unavailable => {},
+        else => return false,
+    };
+    return true;
+}
+
 /// Merge redeclarations onto the same LLVM global. A block-scope static has a
 /// separate identity even when an outer variable has the same C spelling.
 pub fn variable(c: anytype, n: Node, local_static: bool) Error!void {
@@ -20,7 +30,16 @@ pub fn variable(c: anytype, n: Node, local_static: bool) Error!void {
 
     // A tentative/incomplete array can be completed by another declaration.
     const qt = if (decl.definition) |d| d.get(c.tree).variable.qt else decl.qt;
-    const ty = try c.ty(qt, n);
+    // A declaration can refer to an object completed in another unit. Its
+    // address has no local storage. Keep a known definition's actual layout.
+    const ty = if (decl.storage_class == .@"extern" and decl.definition == null)
+        switch (qt.base(c.tree.comp).type) {
+            .@"struct", .@"union" => |r| if (r.layout == null) try c.b.arrayType(0, .i8) else try c.ty(qt, n),
+            .array => |a| if (a.len == .incomplete) try c.b.arrayType(0, try c.ty(a.elem, n)) else try c.ty(qt, n),
+            else => try c.ty(qt, n),
+        }
+    else
+        try c.ty(qt, n);
     const object = if (c.b.getGlobal(name)) |existing| blk: {
         const info = existing.ptrConst(c.b);
         if (info.kind != .variable or info.type != ty)
@@ -29,10 +48,20 @@ pub fn variable(c: anytype, n: Node, local_static: bool) Error!void {
     } else try c.b.addVariable(name, ty, .default);
     const g = object.ptrConst(c.b).global;
     const defines = decl.storage_class != .@"extern" and decl.definition == null;
+    var alignment = @max(object.getAlignment(c.b).toByteUnits() orelse 0, objectAlignment(c.tree, n, qt));
+    if (!local_static) {
+        if (c.file_declarations.get(c.tree.tokSlice(decl.name_tok))) |externs| {
+            for (externs.items) |other| {
+                if (other == n) continue;
+                try applySymbolAttrs(c, other, g, decl.storage_class == .static, defines);
+                alignment = @max(alignment, c.tree.attr_map.requestedAlignment(other, c.tree.comp) orelse 0);
+                try c.bind(other, g.toValue());
+            }
+        }
+    }
     try applySymbolAttrs(c, n, g, local_static or decl.storage_class == .static, defines);
     object.setMutability(if (readOnly(qt, c.tree.comp)) .constant else .global, c.b);
-    const existing_align = object.getAlignment(c.b).toByteUnits() orelse 0;
-    object.setAlignment(.fromByteUnits(@max(existing_align, objectAlignment(c.tree, n, qt))), c.b);
+    object.setAlignment(.fromByteUnits(alignment), c.b);
     try c.bind(n, g.toValue());
     if (decl.initializer) |init| {
         try object.setInitializer(try initializer(c, init, qt), c.b);

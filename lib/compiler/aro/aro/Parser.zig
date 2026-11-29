@@ -862,6 +862,31 @@ fn completesTentativeArray(p: *Parser, name: StringId, qt: QualType) bool {
     return qt.eqlQualified(prev.qt, p.comp);
 }
 
+/// Keep the composite array bound on each earlier declaration. The parser
+/// normally represents an otherwise incomplete tentative definition as one
+/// element, but a later known bound applies to that same object.
+fn completePriorArray(p: *Parser, name: StringId, qt: QualType) Allocator.Error!void {
+    const array = qt.get(p.comp, .array) orelse return;
+    if (array.len != .fixed) return;
+    const prev = p.syms.findSymbol(name) orelse return;
+    if (prev.kind != .decl or prev.qt.isInvalid()) return;
+    const old = prev.qt.get(p.comp, .array) orelse return;
+    if (old.len != .incomplete or !qt.eqlQualified(prev.qt, p.comp)) return;
+
+    var cursor = prev.node.unpack();
+    while (cursor) |index| {
+        const variable = p.getNode(index, .variable) orelse break;
+        if (variable.initializer != null) break;
+        const component = variable.qt.get(p.comp, .array) orelse break;
+        const complete = (try p.comp.type_store.put(p.comp.gpa, .{ .array = .{
+            .elem = component.elem,
+            .len = array.len,
+        } })).withQualifiers(variable.qt);
+        p.tree.nodes.items(.data)[@backingInt(index)][0] = @bitCast(complete);
+        cursor = variable.definition;
+    }
+}
+
 fn findLabel(p: *Parser, name: []const u8) ?TokenIndex {
     for (p.labels.items) |item| {
         switch (item) {
@@ -1726,6 +1751,8 @@ fn decl(p: *Parser) Error!bool {
 
         const interned_name = try p.comp.internString(p.tokSlice(init_d.d.name));
         const completes_tentative_array = p.completesTentativeArray(interned_name, init_d.d.qt);
+        if (p.func.qt == null and decl_spec.storage_class != .typedef and !init_d.d.qt.isInvalid())
+            try p.completePriorArray(interned_name, init_d.d.qt);
         if (decl_spec.storage_class == .typedef) {
             const typedef_qt = if (init_d.d.qt.isInvalid())
                 init_d.d.qt
@@ -2428,6 +2455,22 @@ fn initDeclarator(p: *Parser, decl_spec: *DeclSpec, decl_node: Node.Index) Error
                 init_d.d.qt = .invalid;
             }
         },
+    }
+
+    if (p.func.qt == null and decl_spec.storage_class != .typedef and !init_d.d.qt.isInvalid()) {
+        if (init_d.d.qt.get(p.comp, .array)) |array| composite: {
+            if (array.len != .incomplete) break :composite;
+            const name = try p.comp.internString(p.tokSlice(init_d.d.name));
+            const previous = p.syms.findSymbol(name) orelse break :composite;
+            if ((previous.kind != .decl and previous.kind != .def) or previous.qt.isInvalid()) break :composite;
+            const old = previous.qt.get(p.comp, .array) orelse break :composite;
+            if (old.len != .fixed or !init_d.d.qt.eqlQualified(previous.qt, p.comp)) break :composite;
+            // The bound is already visible while parsing a following initializer.
+            init_d.d.qt = (try p.comp.type_store.put(gpa, .{ .array = .{
+                .elem = array.elem,
+                .len = old.len,
+            } })).withQualifiers(init_d.d.qt);
+        }
     }
 
     if (p.eatToken(.equal)) |eq| {

@@ -131,6 +131,51 @@ test "C SysV lowering classifies register and memory records and promoted vararg
     }) |needle| try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
 }
 
+test "C incomplete extern records keep external addresses and completed definitions" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\struct item;
+        \\extern struct item opaque __attribute__((visibility("hidden")));
+        \\union pending;
+        \\extern union pending another;
+        \\void *const address = &opaque;
+        \\union pending *get(void) { return &another; }
+        \\struct late;
+        \\extern struct late defined;
+        \\struct late { int value; };
+        \\struct late defined = { 27 };
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    for ([_][]const u8{ "@opaque = external hidden global [0 x i8]", "@another = external global [0 x i8]", "@address = constant ptr @opaque", "@defined = global { i32 } { i32 27 }" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+}
+
+test "C incomplete extern arrays preserve identities and composite bounds" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\union not_used { long value; double f; };
+        \\extern union not_used unused;
+        \\extern const int table[] __attribute__((visibility("hidden")));
+        \\const int *source(void) { return table; }
+        \\extern int early[3]; int early[];
+        \\int late[]; extern int late[4];
+        \\int single[];
+        \\extern int initialized[]; int initialized[] = { 8, 9 };
+        \\extern int seen[6]; extern int seen[]; _Static_assert(sizeof seen == 24, "composite bound");
+    , &diagnostics.writer, &ir.writer);
+    for ([_][]const u8{ "@table = external hidden constant [0 x i32]", "@early = global [3 x i32]", "@late = global [4 x i32]", "@single = global [1 x i32]", "@initialized = global [2 x i32]" }) |needle| {
+        try std.testing.expect(std.mem.find(u8, ir.written(), needle) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, ir.written(), "@unused") == null);
+}
+
 test "C SysV lowering diagnoses a packed aggregate before writing IR" {
     var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer ir.deinit();

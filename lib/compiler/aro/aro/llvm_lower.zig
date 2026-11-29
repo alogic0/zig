@@ -44,20 +44,23 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
     defer c.inline_definitions.deinit(tree.comp.gpa);
     defer c.needed_inline.deinit(tree.comp.gpa);
     defer {
-        var lists = c.prototypes.valueIterator();
+        var lists = c.file_declarations.valueIterator();
         while (lists.next()) |list| list.deinit(tree.comp.gpa);
-        c.prototypes.deinit(tree.comp.gpa);
+        c.file_declarations.deinit(tree.comp.gpa);
     }
     // A declaration in a header may set linkage/visibility for a later
-    // definition. Leave unused prototypes lazy, including opaque ABI types.
-    for (tree.root_decls.items) |n| switch (n.get(tree)) {
-        .function => |f| if (f.body == null and (f.static or tree.attr_map.attrs(n).len != 0)) {
-            const item = try c.prototypes.getOrPut(tree.comp.gpa, tree.tokSlice(f.name_tok));
-            if (!item.found_existing) item.value_ptr.* = .empty;
-            try item.value_ptr.append(tree.comp.gpa, n);
-        },
-        else => {},
-    };
+    // definition. A header can declare an extern object or function with a
+    // type the translation unit never uses.
+    for (tree.root_decls.items) |n| {
+        const tok = switch (n.get(tree)) {
+            .function => |f| if (f.body == null and (f.static or tree.attr_map.attrs(n).len != 0)) f.name_tok else continue,
+            .variable => |v| if (v.storage_class == .@"extern") v.name_tok else continue,
+            else => continue,
+        };
+        const item = try c.file_declarations.getOrPut(tree.comp.gpa, tree.tokSlice(tok));
+        if (!item.found_existing) item.value_ptr.* = .empty;
+        try item.value_ptr.append(tree.comp.gpa, n);
+    }
     for (tree.root_decls.items) |n| {
         if (c.canDeferInline(n))
             try c.inline_definitions.put(tree.comp.gpa, tree.tokSlice(n.get(tree).function.name_tok), n);
@@ -86,7 +89,7 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
         if (try Aliases.bindDeclaration(&c, n)) continue;
         switch (n.get(tree)) {
             .global_asm, .empty_decl, .static_assert, .typedef, .struct_decl, .union_decl, .enum_decl, .struct_forward_decl, .union_forward_decl, .enum_forward_decl => {},
-            .variable => try Globals.variable(&c, n, false),
+            .variable => if (!Globals.canDeferExtern(tree, n)) try Globals.variable(&c, n, false),
             .function => |f| if (f.body) |body| {
                 if (!c.canDeferInline(n)) try c.functionBody(n, body);
             },
@@ -117,7 +120,7 @@ const Context = struct {
     bindings: std.AutoHashMapUnmanaged(Node.Index, Builder.Value) = .empty,
     labels: std.StringHashMapUnmanaged(Block) = .empty,
     guarded_functions: std.AutoHashMapUnmanaged(Builder.Function.Index, void) = .empty,
-    prototypes: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
+    file_declarations: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
     inline_definitions: std.StringHashMapUnmanaged(Node.Index) = .empty,
     needed_inline: std.ArrayList(Node.Index) = .empty,
     compound_value: ?Builder.Value = null,
@@ -149,6 +152,11 @@ const Context = struct {
     pub fn lookup(c: *Context, n: Node.Index) Error!Builder.Value {
         if (c.bindings.get(n)) |v| return v;
         return switch (n.get(c.tree)) {
+            .variable => |v| blk: {
+                if (v.storage_class != .@"extern") return c.fail(n, "unbound C object in object emission", .{});
+                try Globals.variable(c, n, false);
+                break :blk c.bindings.get(n).?;
+            },
             .function => |f| blk: {
                 try c.requireInline(c.tree.tokSlice(f.name_tok));
                 break :blk (try c.declareFunction(n)).toValue(c.b);
@@ -164,7 +172,7 @@ const Context = struct {
         };
         if (f.body == null or !f.static or !f.@"inline") return false;
         if (!c.onlyAdvisoryAttrs(n)) return false;
-        if (c.prototypes.get(c.tree.tokSlice(f.name_tok))) |prototypes| {
+        if (c.file_declarations.get(c.tree.tokSlice(f.name_tok))) |prototypes| {
             for (prototypes.items) |p| if (!c.onlyAdvisoryAttrs(p)) return false;
         }
         return true;
@@ -231,7 +239,7 @@ const Context = struct {
         for (idx.getAttributes(c.b).func(c.b).slice(c.b)) |attr| {
             if (attr.getKind(c.b) == .noreturn) no_return = true;
         }
-        if (c.prototypes.get(c.tree.tokSlice(f.name_tok))) |decls| {
+        if (c.file_declarations.get(c.tree.tokSlice(f.name_tok))) |decls| {
             for (decls.items) |decl| {
                 const proto = decl.get(c.tree).function;
                 no_return = no_return or c.tree.attr_map.hasAttribute(decl, .noreturn);
