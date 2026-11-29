@@ -280,3 +280,22 @@ test "C object lowering binds local GNU register variables only at their matchin
         try std.testing.expectEqualStrings("", ir.written());
     }
 }
+
+test "C nested type queries retain unevaluated operands and declaration alignment" {
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emit(
+        \\extern int called(void);
+        \\int aligned_global __attribute__((aligned(64)));
+        \\int boundary(unsigned name) {
+        \\    static const short values[7] = {1};
+        \\    return name >= sizeof(values)/sizeof(values[called()]) ||
+        \\        name == __alignof__(aligned_global) / __alignof__(short);
+        \\}
+    , &diagnostics.writer, &ir.writer);
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expect(std.mem.find(u8, ir.written(), "call i32 @called(") == null);
+    try std.testing.expect(std.mem.find(u8, ir.written(), "define i32 @boundary(") != null);
+}

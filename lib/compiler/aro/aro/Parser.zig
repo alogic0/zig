@@ -9276,7 +9276,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 }
             }
 
-            return .{
+            const result: Result = .{
                 .qt = qt,
                 .node = try p.addNode(.{ .sizeof_expr = .{
                     .op_tok = tok,
@@ -9286,6 +9286,8 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 } }),
                 .val = val,
             };
+            try result.putValue(p);
+            return result;
         },
         .keyword_alignof,
         .keyword_alignof1,
@@ -9318,7 +9320,7 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 try p.err(tok, .invalid_alignof, .{operand_qt});
             }
 
-            return .{
+            const result: Result = .{
                 .qt = qt,
                 .node = try p.addNode(.{ .alignof_expr = .{
                     .op_tok = tok,
@@ -9328,6 +9330,8 @@ fn unExpr(p: *Parser, eval: bool) Error!?Result {
                 } }),
                 .val = val,
             };
+            try result.putValue(p);
+            return result;
         },
         .keyword_extension => {
             p.tok_i += 1;
