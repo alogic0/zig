@@ -28,6 +28,7 @@ pub fn lower(tree: *const Tree, builder: *Builder) Error!void {
 pub const Options = struct {
     sanitize_undefined: bool = false,
     stack_protector_strong: bool = false,
+    emit_required_stack_guards: bool = false,
     strict_fp: bool = false,
     debug_lines: bool = false,
     source_path: []const u8 = "",
@@ -39,6 +40,7 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
     if (options.debug_lines) try Debug.init(&c);
     defer c.bindings.deinit(tree.comp.gpa);
     defer c.labels.deinit(tree.comp.gpa);
+    defer c.guarded_functions.deinit(tree.comp.gpa);
     defer c.inline_definitions.deinit(tree.comp.gpa);
     defer c.needed_inline.deinit(tree.comp.gpa);
     defer {
@@ -80,6 +82,15 @@ pub fn lowerWithOptions(tree: *const Tree, builder: *Builder, options: Options) 
     }
     while (c.needed_inline.pop()) |n| try c.functionBody(n, n.get(tree).function.body.?);
     try Aliases.resolve(&c);
+    // A reference or redeclaration can refresh the function's ABI attributes
+    // during lowering. Add the guard after every definition has been resolved.
+    var guarded = c.guarded_functions.keyIterator();
+    while (guarded.next()) |idx| {
+        var attrs = try idx.getAttributes(builder).toWip(builder);
+        defer attrs.deinit(builder);
+        try attrs.addFnAttr(.sspreq, builder);
+        idx.setAttributes(try attrs.finish(builder), builder);
+    }
 }
 
 const Context = struct {
@@ -92,6 +103,7 @@ const Context = struct {
     w: *Wip = undefined,
     bindings: std.AutoHashMapUnmanaged(Node.Index, Builder.Value) = .empty,
     labels: std.StringHashMapUnmanaged(Block) = .empty,
+    guarded_functions: std.AutoHashMapUnmanaged(Builder.Function.Index, void) = .empty,
     prototypes: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
     inline_definitions: std.StringHashMapUnmanaged(Node.Index) = .empty,
     needed_inline: std.ArrayList(Node.Index) = .empty,
@@ -238,7 +250,7 @@ const Context = struct {
 
     pub fn tempSlot(c: *Context, n: Node.Index, qt: QualType) Error!Builder.Value {
         if (c.options.stack_protector_strong and c.containsArray(qt))
-            return c.fail(n, "strong stack protection for automatic arrays is unsupported", .{});
+            try c.requireStackGuard(n, "automatic arrays");
         // Hoist the storage to entry so a goto can bypass its initialization
         // without also bypassing the address definition.
         const saved = c.w.cursor;
@@ -248,6 +260,12 @@ const Context = struct {
         c.w.cursor = saved;
         if (saved.block == .entry) c.w.cursor.instruction += 1;
         return ptr;
+    }
+
+    pub fn requireStackGuard(c: *Context, n: Node.Index, comptime reason: []const u8) Error!void {
+        if (!c.options.emit_required_stack_guards)
+            return c.fail(n, "strong stack protection for " ++ reason ++ " is unsupported", .{});
+        try c.guarded_functions.put(c.tree.comp.gpa, c.w.function, {});
     }
 
     fn containsArray(c: *Context, qt: QualType) bool {

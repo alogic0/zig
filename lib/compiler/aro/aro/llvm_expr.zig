@@ -375,7 +375,7 @@ pub fn value(c: anytype, n: N) Error!B.Value {
         .addr_of_expr => |un| {
             const ptr = try addressMode(c, un.operand, true);
             if (c.options.stack_protector_strong and try needsAddressCanary(c, un.operand))
-                return c.fail(n, "strong stack protection for an address-taken automatic object is unsupported", .{});
+                try c.requireStackGuard(n, "an address-taken automatic object");
             return ptr;
         },
         .cast => |cast| {

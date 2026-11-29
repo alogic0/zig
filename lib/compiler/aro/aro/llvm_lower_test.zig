@@ -6,6 +6,10 @@ const Preprocessor = @import("Preprocessor.zig");
 const lower = @import("llvm_lower.zig");
 
 fn emit(source: []const u8, diagnostics: *std.Io.Writer, output: *std.Io.Writer) !void {
+    return emitWithOptions(source, diagnostics, output, .{});
+}
+
+fn emitWithOptions(source: []const u8, diagnostics: *std.Io.Writer, output: *std.Io.Writer, options: lower.Options) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var messages: Diagnostics = .{ .output = .{ .to_writer = .{ .mode = .no_color, .writer = diagnostics } } };
@@ -30,8 +34,40 @@ fn emit(source: []const u8, diagnostics: *std.Io.Writer, output: *std.Io.Writer)
     try std.testing.expectEqual(0, messages.errors);
     var builder = try std.zig.llvm.Builder.init(.{ .allocator = std.testing.allocator, .name = "case.c" });
     defer builder.deinit();
-    try lower.lower(&tree, &builder);
+    try lower.lowerWithOptions(&tree, &builder, options);
     try builder.print(output);
+}
+
+test "strong C stack protection marks required definitions and preserves the C ABI" {
+    const source =
+        \\extern void escape(void *);
+        \\struct Large { long a, b, c; };
+        \\struct Large guarded(struct Large input) { char local[9]; escape(local); return input; }
+        \\int taken(int x) { escape(&x); return x; }
+        \\int *global(void) { static int x[2]; return &x[1]; }
+        \\int *offset(int *x) { return &x[1]; }
+    ;
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    var diagnostics: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer diagnostics.deinit();
+    try emitWithOptions(source, &diagnostics.writer, &ir.writer, .{ .stack_protector_strong = true, .emit_required_stack_guards = true });
+    try std.testing.expectEqualStrings("", diagnostics.written());
+    try std.testing.expect(std.mem.find(u8, ir.written(), "sspreq") != null);
+    var lines = std.mem.tokenizeScalar(u8, ir.written(), '\n');
+    var checked: usize = 0;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "define ")) continue;
+        const guarded = std.mem.find(u8, line, "@guarded(") != null;
+        const taken = std.mem.find(u8, line, "@taken(") != null;
+        if (guarded) {
+            try std.testing.expect(std.mem.find(u8, line, "sret(") != null);
+            try std.testing.expect(std.mem.find(u8, line, "byval(") != null);
+        }
+        try std.testing.expectEqual(guarded or taken, std.mem.find(u8, line, " #") != null);
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), checked);
 }
 
 test "C object lowering keeps an uncalled external definition and a switch over an initialized local array" {
