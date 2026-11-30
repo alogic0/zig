@@ -18,8 +18,8 @@ stage=${ZLLVM_RUN_ROOT:?}
 work=${ZLLVM_TEMP_ROOT:?}
 zigsrc=$(cd "$(dirname "$recipe")/../.." && pwd)
 (cd "$assets" && sha256sum --strict -c SHA256SUMS)
-read -r backend_rev < "$zigsrc/ci/sdk/backend.rev"
-driver_rev=$(git -C "$zigsrc" rev-parse HEAD)
+driver_rev=$(git -C "$zigsrc" rev-parse --verify --end-of-options "${SDK_CANDIDATE_REV:-HEAD}^{commit}")
+backend_rev=$(git -C "$zigsrc" show "$driver_rev:ci/sdk/backend.rev")
 grep -Fx "zig $driver_rev" "$assets/PROVENANCE.txt"
 grep -Fx "z_llvm $backend_rev" "$assets/PROVENANCE.txt"
 archive="zig-zllvm-${driver_rev:0:12}-x86_64-linux.tar.zst"
@@ -56,7 +56,7 @@ mounts=()
 for path in /usr /bin /sbin /lib /lib64 /etc/passwd /etc/group /etc/alternatives /etc/ld.so.cache /etc/os-release "$HOME/bin" "$HOME/.zig"; do
     mounts+=(--volume "$path:$path:ro")
 done
-mkdir "$work/temp"
+mkdir -p "$work/temp"
 docker run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges \
     --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,mode=1777 "${mounts[@]}" \
     -v "$work/backend:$canonical" -v "$repo/local-state:$canonical/local-state" \
