@@ -6,7 +6,7 @@
 
 ## Qualify and promote a candidate
 
-Download the artifact from the archive workflow run and unzip it into an empty directory. The SDK tarball, source archives, assembler source package, checksums and build provenance are all in that directory. Check out the exact Zig revision on the `zig` line in `PROVENANCE.txt`.
+Download the artifact from the archive workflow run and unzip it into an empty directory. The SDK tarball, source archives, assembler source package, checksums and build provenance are all in that directory. By default the suite checks the artifact against the current Zig checkout. To qualify an earlier archive with a newer test harness, set `SDK_CANDIDATE_REV` to the commit of the archive workflow run. The harness reads the backend pin from that commit and verifies both revisions against the packaged provenance.
 
 Run the release suite on the integration host. The pinned backend requires its audited stage4 executable, matching Git source, LLVM 22 reference tools, the backend's validation utilities, a Zig 0.17.0 development compiler and at least 20 GB free at admission. The host recipe uses Docker and the established integration layout (tools in `$HOME/bin`, bootstrap in `$HOME/.zig`). It mounts private source checkouts at the historical fixture paths and records build products through the backend's managed validation launcher. The backend and Zig checkouts must contain the pinned revisions. The Zig checkout supplies `build/stage4/bin/zig`. [Backend integration environment](https://github.com/alogic0/z-llvm/blob/94b8e559099b0ca238358459b55836cf2276dd80/docs/environment.md)
 
