@@ -1,0 +1,32 @@
+name: SDK build
+on:
+  pull_request:
+    branches: [zllvm-sdk]
+  push:
+    branches: [zllvm-sdk]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: SDK build and smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and extract the G2.1 compiler
+        run: ci/sdk/seed.sh "$RUNNER_TEMP/seed"
+      - name: Build the SDK
+        run: |
+          BOOTSTRAP_ZIG="$RUNNER_TEMP/seed/bin/zig" ci/sdk/build.sh \
+            "$RUNNER_TEMP/build" "$RUNNER_TEMP/sdk" "$(command -v x86_64-linux-gnu-as)"
+      - name: Compile, link and run C and ReleaseFast Zig
+        run: ci/sdk/smoke.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/smoke"

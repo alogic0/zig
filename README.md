@@ -15,36 +15,23 @@ LLVM, Clang, LLD, or CMake.
 
 Start in a checkout of this branch on x86-64 Ubuntu. Install the
 [G2.1 SDK](https://github.com/alogic0/z-llvm/blob/94b8e559099b0ca238358459b55836cf2276dd80/docs/install_toolchain.md#install-the-reviewed-archive)
-and set `BOOTSTRAP_ZIG` to the absolute path of its `bin/zig` (for the
-guide's default installation, `BOOTSTRAP_ZIG="$HOME/zig-zllvm-0.17.0-g2.1/bin/zig"`).
+and set `BOOTSTRAP_ZIG` to the absolute path of its `bin/zig` if you use
+a different installation prefix from the guide.
 Install Git and GNU binutils. The GNU C hello below also uses the
 host's libc development headers and startup objects (on Ubuntu, install
 `build-essential`). The assembler copied into this local installation
 uses the host's shared libraries.
 
 The G2.1 compiler uses its native x86-64 backend to build the provider,
-driver, and frontend. The provider revision below has the same `src/`
+driver, and frontend. The [pinned provider revision](ci/sdk/backend.rev) has the same `src/`
 as C SDK Preview 2. The rebuilt driver uses this provider for C object
 generation. Run both blocks in the same shell.
 
 ```sh
-bootstrap=${BOOTSTRAP_ZIG:?set BOOTSTRAP_ZIG to the installed G2.1 bin/zig}
-test "$("$bootstrap" version)" = 0.17.0
 work="$PWD/.zig-cache/sdk-build"
 sdk="$PWD/zig-out"
-backend_rev=94b8e559099b0ca238358459b55836cf2276dd80
-mkdir -p "$work"
-git init -q "$work/z-llvm"
-git -C "$work/z-llvm" fetch --depth=1 https://github.com/alogic0/z-llvm.git "$backend_rev"
-git -C "$work/z-llvm" checkout -q --detach "$backend_rev"
-
-"$bootstrap" build-exe "$work/z-llvm/src/main.zig" \
-  -OReleaseFast -mcpu=baseline -fstrip -fno-llvm "-femit-bin=$work/z_llvm"
-ZIG_LIB_DIR="$PWD/lib" "$bootstrap" build -p "$sdk" -j2 \
-  -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true \
-  -Ddev=full -Dversion-string=0.17.0 -Denable-llvm=false -Duse-llvm=false \
-  -Dflat=false -Dno-lib=false -Dno-langref=true -Dzllvm-c-frontend=true \
-  "-Dzllvm-c-provider=$work/z_llvm" "-Dzllvm-c-assembler=$(command -v x86_64-linux-gnu-as)"
+BOOTSTRAP_ZIG="${BOOTSTRAP_ZIG:-$HOME/zig-zllvm-0.17.0-g2.1/bin/zig}" \
+  ci/sdk/build.sh "$work" "$sdk" "$(command -v x86_64-linux-gnu-as)"
 ```
 
 Compile and run a C program with the installed driver. It should print
@@ -55,6 +42,9 @@ printf '%s\n' '#include <stdio.h>' 'int main(void) { return puts("hello") < 0; }
 "$sdk/bin/zig" cc "$work/hello.c" -o "$work/hello"
 "$work/hello"
 ```
+
+For the downloadable archive, release checks and source provenance, see
+[SDK CI and release qualification](ci/sdk/README.md).
 
 ## Documentation
 

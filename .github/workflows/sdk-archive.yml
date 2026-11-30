@@ -1,0 +1,50 @@
+name: SDK archive
+on:
+  workflow_dispatch:
+  push:
+    tags: ['sdk-*']
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: Build and test the x86-64 Linux archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare G2.1 and build static GNU as
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev
+          ci/sdk/seed.sh "$RUNNER_TEMP/seed"
+          ci/sdk/assembler.sh "$RUNNER_TEMP/assembler"
+      - name: Build the SDK and matched compiler runtimes
+        run: |
+          BOOTSTRAP_ZIG="$RUNNER_TEMP/seed/bin/zig" ci/sdk/build.sh \
+            "$RUNNER_TEMP/build" "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/assembler/as"
+          ci/sdk/runtimes.sh install "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/runtime-build"
+      - name: Package tools, sources, licenses and checksums
+        run: ci/sdk/package.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/build" "$RUNNER_TEMP/assembler" "$RUNNER_TEMP/assets"
+      - name: Verify the extracted archive and run GNU C, Zig and static musl
+        run: |
+          sdk="$RUNNER_TEMP/extracted sdk"
+          mkdir "$sdk"
+          cd "$RUNNER_TEMP/assets"
+          sha256sum -c SHA256SUMS
+          driver_rev=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          tar --zstd -xf "zig-zllvm-${driver_rev:0:12}-x86_64-linux.tar.zst" -C "$sdk"
+          (cd "$sdk" && sha256sum -c BINARIES.sha256)
+          "$GITHUB_WORKSPACE/ci/sdk/runtimes.sh" verify "$sdk" "$RUNNER_TEMP/runtime-check"
+          "$GITHUB_WORKSPACE/ci/sdk/smoke.sh" "$sdk" "$RUNNER_TEMP/smoke" --archive
+      - name: Upload verified release candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/assets/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
