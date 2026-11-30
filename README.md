@@ -5,6 +5,57 @@ A general-purpose programming language and toolchain for maintaining
 
 https://ziglang.org/
 
+## Build the z_llvm SDK for x86-64 Linux
+
+The `zllvm-sdk` branch adds direct C compilation through Aro and the
+`z_llvm` object emitter. The instructions below install `bin/zig`,
+`bin/aro-llvm`, `bin/z_llvm`, `bin/as`, and the SDK libraries under
+`zig-out/`. This build uses Zig's native linker and requires no system
+LLVM, Clang, LLD, or CMake.
+
+Start in a checkout of this branch on x86-64 Ubuntu. Install the
+[G2.1 SDK](https://github.com/alogic0/z-llvm/blob/94b8e559099b0ca238358459b55836cf2276dd80/docs/install_toolchain.md#install-the-reviewed-archive)
+and set `BOOTSTRAP_ZIG` to the absolute path of its `bin/zig` (for the
+guide's default installation, `BOOTSTRAP_ZIG="$HOME/zig-zllvm-0.17.0-g2.1/bin/zig"`).
+Install Git and GNU binutils. The GNU C hello below also uses the
+host's libc development headers and startup objects (on Ubuntu, install
+`build-essential`). The assembler copied into this local installation
+uses the host's shared libraries.
+
+The G2.1 compiler uses its native x86-64 backend to build the provider,
+driver, and frontend. The provider revision below has the same `src/`
+as C SDK Preview 2. The rebuilt driver uses this provider for C object
+generation. Run both blocks in the same shell.
+
+```sh
+bootstrap=${BOOTSTRAP_ZIG:?set BOOTSTRAP_ZIG to the installed G2.1 bin/zig}
+test "$("$bootstrap" version)" = 0.17.0
+work="$PWD/.zig-cache/sdk-build"
+sdk="$PWD/zig-out"
+backend_rev=94b8e559099b0ca238358459b55836cf2276dd80
+mkdir -p "$work"
+git init -q "$work/z-llvm"
+git -C "$work/z-llvm" fetch --depth=1 https://github.com/alogic0/z-llvm.git "$backend_rev"
+git -C "$work/z-llvm" checkout -q --detach "$backend_rev"
+
+"$bootstrap" build-exe "$work/z-llvm/src/main.zig" \
+  -OReleaseFast -mcpu=baseline -fstrip -fno-llvm "-femit-bin=$work/z_llvm"
+ZIG_LIB_DIR="$PWD/lib" "$bootstrap" build -p "$sdk" -j2 \
+  -Dtarget=x86_64-linux-gnu -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true \
+  -Ddev=full -Dversion-string=0.17.0 -Denable-llvm=false -Duse-llvm=false \
+  -Dflat=false -Dno-lib=false -Dno-langref=true -Dzllvm-c-frontend=true \
+  "-Dzllvm-c-provider=$work/z_llvm" "-Dzllvm-c-assembler=$(command -v x86_64-linux-gnu-as)"
+```
+
+Compile and run a C program with the installed driver. It should print
+`hello`. The first link builds the required runtime libraries from source.
+
+```sh
+printf '%s\n' '#include <stdio.h>' 'int main(void) { return puts("hello") < 0; }' > "$work/hello.c"
+"$sdk/bin/zig" cc "$work/hello.c" -o "$work/hello"
+"$work/hello"
+```
+
 ## Documentation
 
 If you are looking at this README file in a source tree, please refer to the
@@ -17,7 +68,7 @@ Otherwise, you're looking at a release of Zig, so you can find the language
 reference at `doc/langref.html`, and the standard library documentation by
 running `zig std`, which will open a browser tab.
 
-## Installation
+## Upstream Zig installation
 
  * [download a pre-built binary](https://ziglang.org/download/)
  * [install from a package manager](https://ziglang.org/learn/getting-started/#managers)
@@ -42,6 +93,10 @@ using it immediately. There is no need to install it globally, although this
 mechanism supports that use case too (i.e. `/usr/bin/zig` and `/usr/lib/zig/`).
 
 ## Building from Source
+
+The CMake, bootstrap, and platform-specific sections below describe upstream
+Zig builds. For this branch's C-capable SDK, use the
+[x86-64 Linux SDK build](#build-the-z_llvm-sdk-for-x86-64-linux) above.
 
 Ensure you have the required dependencies:
 
